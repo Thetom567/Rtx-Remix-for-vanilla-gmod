@@ -476,8 +476,9 @@ void selectTiles(const View& v, std::vector<int>& out) {
 		if (amp < kAmpMin * keepAt && foam < kFoamShown * keepAt) continue;
 		float dx = t.x0 + kTile * 0.5f - v.ex, dy = t.y0 + kTile * 0.5f - v.ey, dz = g_planes[t.plane].z - v.ez;
 		float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-		if (d >= v.farD) continue;
-		if (d > kTile * 2 && dx * v.fx + dy * v.fy + dz * v.fz <= v.cosView * d) continue;
+		if (v.farD > 0 && d >= v.farD) continue;  // (no distance asked for: what is in view is drawn)
+		// not in view: the tile is clear of the view cone by more than its own size
+		if (d > kTile * 2 && dx * v.fx + dy * v.fy + dz * v.fz + kTile * 0.75f <= v.cosView * d) continue;
 		t.dist = d;
 		t.score = std::max(amp, foam * 0.5f) / (d + 150);
 		keep.push_back(ti);
@@ -664,6 +665,10 @@ void runUpdate(const Request& req, Input& in) {
 	if (g_active.empty()) g_stats.verts = 0;
 	g_stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 	g_stats.simMs = ss.ms;
+	g_stats.bodyMs = ss.bodyMs;
+	g_stats.simSleeping = ss.sleeping;
+	g_stats.waveMs = ss.waveMs;
+	g_stats.foamMs = ss.foamMs;
 	g_stats.simTiles = ss.tiles;
 	g_stats.simSteps = ss.steps;
 	g_stats.threads = helpers().size();
@@ -915,7 +920,9 @@ void setWaves(const WaveSettings& s) {
 	if (std::isfinite(s.strength)) w.strength = static_cast<float>(s.strength);
 	if (std::isfinite(s.headMax)) w.headMax = static_cast<float>(s.headMax);
 	if (std::isfinite(s.tau)) w.tau = static_cast<float>(s.tau);
-	if (std::isfinite(s.maxTiles)) w.maxTiles = static_cast<int>(std::clamp(s.maxTiles, 0.0, 8000.0));
+	// (0: no limit)
+	if (std::isfinite(s.maxTiles))
+		w.maxTiles = s.maxTiles <= 0 ? 1 << 28 : static_cast<int>(std::clamp(s.maxTiles, 16.0, 1.0e6));
 	if (std::isfinite(s.foam)) w.foam = static_cast<float>(std::clamp(s.foam, 0.0, 4.0));
 	if (std::isfinite(s.foamLife)) w.foamLife = static_cast<float>(std::clamp(s.foamLife, 0.5, 60.0));
 	if (std::isfinite(s.maxBody))

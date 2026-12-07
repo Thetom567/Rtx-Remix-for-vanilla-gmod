@@ -44,6 +44,11 @@ Open the spawn menu and go to **Utilities > Vanilla Water**. The panel covers th
 preset, water type, wave strength, speed, direction and size, refraction, shoreline foam,
 reflections, under-water effects and what is allowed to make waves.
 
+Performance options limit how much water is simulated and drawn: `vwater_max_tiles` caps the
+simulated tiles, `vwater_draw_radius` limits how far from the camera water interaction is drawn,
+and `vwater_no_budget` lifts the drawing limit. `vwater_show_stats 1` shows on screen where the
+water's time goes.
+
 The settings are console variables starting with `vwater_` (for example `vwater_enable`,
 `vwater_type` and `vwater_waves`), so they can also be set from the console or a config file.
 The console command `vwater_status` reports performance.

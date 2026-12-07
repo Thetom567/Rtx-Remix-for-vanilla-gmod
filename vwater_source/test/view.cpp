@@ -104,6 +104,17 @@ int main() {
 	check(ripples() != was, "...and so does a change of the tiles drawn", water::stats().tiles);
 
 	water::updateNow(t, view);
+	const int inView = water::stats().tiles;
+	water::View cut = view;
+	cut.farD = 1;  // a distance asked for: nothing is that near
+	water::updateNow(t, cut);
+	check(water::stats().tiles < inView, "a distance limit leaves tiles flat", water::stats().tiles);
+	water::View open = view;
+	open.farD = 0;  // none asked for: all in view
+	water::updateNow(t, open);
+	check(water::stats().tiles == inView && inView > 0, "no limit of distance draws all in view", water::stats().tiles);
+
+	water::updateNow(t, view);
 	keep = water::frame(); was = ripples();
 	float deep[water::kDepthCells * water::kDepthCells];
 	for (float& d : deep) d = 40;
@@ -125,6 +136,25 @@ int main() {
 	}
 	std::printf("info %d tiles, %d vertices: %.3f ms an update with a step, %.3f without\n", water::stats().tiles,
 	            water::stats().verts, with / 60, without / 60);
+
+	// how many tiles are simulated at once: a limit, or none
+	{
+		auto spread = [&](double limit) {
+			water::clearRipples();
+			water::WaveSettings w { NAN, NAN, NAN, NAN, limit, NAN, NAN, NAN, NAN };
+			water::setWaves(w);
+			for (int gy = 0; gy < 12; ++gy)
+				for (int gx = 0; gx < 12; ++gx) water::queueImpulse(0, -900.0f + gx * 150, -900.0f + gy * 150, 3, 24);
+			for (int i = 0; i < 6; ++i) {
+				t += 1.0 / 60;
+				water::updateNow(t, view);
+			}
+			return water::stats().simTiles;
+		};
+		const int limited = spread(20), unlimited = spread(0);
+		check(limited <= 20, "a limit of tiles holds", limited);
+		check(unlimited > 60, "0 is no limit of tiles", unlimited);
+	}
 
 	water::clearRipples();
 	water::updateNow(t, view);

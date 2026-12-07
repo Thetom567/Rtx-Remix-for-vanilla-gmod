@@ -41,13 +41,15 @@ struct Frame {
 struct View {
 	float ex, ey, ez, fx, fy, fz, cosView;
 	int n, budget;
-	float nearD, farD;
+	float nearD, farD;  // full detail within nearD, half beyond; flat beyond farD (0: no limit)
 };
 
 struct Stats {
 	int verts = 0, tiles = 0, simTiles = 0, simSteps = 0, bodies = 0, staticMeshes = 0, tilesTotal = 0;
 	int threads = 1;  // that the last update's work was shared by
 	double ms = 0, simMs = 0;
+	int simSleeping = 0;                        // of simTiles: at rest under a body that holds still
+	double bodyMs = 0, waveMs = 0, foamMs = 0;  // simMs, of it: bodies pushing, the waves, the foam
 };
 
 // Optional simulation settings: NaN leaves a value as it is.

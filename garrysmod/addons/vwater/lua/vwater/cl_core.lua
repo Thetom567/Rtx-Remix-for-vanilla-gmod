@@ -62,6 +62,9 @@ W.cv = {
 	foam = cvar("vwater_foam", "1", "Foam where waves break, bodies churn the water and things splash (needs waves from objects)", 0, 1),
 	foamAmount = cvar("vwater_foam_amount", "1", "How much foam is made (multiplier)", 0, 3),
 	foamLife = cvar("vwater_foam_life", "5", "About how long foam takes to fade, seconds", 1, 30),
+	maxTiles = cvar("vwater_max_tiles", "0", "Most 64-unit tiles of water simulated at once (0: no limit; big wakes cost a lot)", 0, 100000),
+	drawRadius = cvar("vwater_draw_radius", "0", "Water interaction is drawn only within this many units of the camera (0: no limit, all in view)", 0, 20000),
+	noBudget = cvar("vwater_no_budget", "0", "Draw all water interaction in view, however much (no vertex limit; can cost fps)", 0, 1),
 	maxProp = cvar("vwater_max_prop_size", "1150", "Widest prop that pushes the water, units (0: no limit; very large ones cost a lot)", 0, 8192),
 	refraction = cvar("vwater_refraction", "1", "How much the waves distort what lies below", 0, 3),
 	depth = cvar("vwater_depth", "1", "Clear shallows and dark deep water, from the map's real depth", 0, 1),
@@ -70,6 +73,7 @@ W.cv = {
 	reflections = cvar("vwater_reflections", "1", "Mirror the world in the water (draws the view a second time)", 0, 1),
 	reflectionScale = cvar("vwater_reflection_scale", "0.5", "Resolution of the reflections, share of the screen's", 0.25, 1),
 	reflectionSkip = cvar("vwater_reflection_skip", "1", "No mirrored view while no water can be seen", 0, 1),
+	showStats = cvar("vwater_show_stats", "0", "Show where the water's time goes, on the screen (for finding what is slow)", 0, 1),
 	reflectionCheap = cvar("vwater_reflection_cheap", "0", "Cheaper reflections: no entities in them (props, players, NPCs)", 0, 1),
 	underSky = cvar("vwater_underwater_sky", "1", "Show the sky when looking up from under water", 0, 1),
 	underWobble = cvar("vwater_underwater_wobble", "1", "How much the view wavers under water (0: not at all)", 0, 2),
@@ -151,6 +155,9 @@ function W.Resolve()
 		foam = (interaction and W.cv.foam:GetBool()) and math.Clamp(W.cv.foamAmount:GetFloat(), 0, 3) or 0,
 		foamLife = math.Clamp(W.cv.foamLife:GetFloat(), 1, 30),
 		maxProp = math.Clamp(W.cv.maxProp:GetFloat(), 0, 8192),
+		maxTiles = math.Clamp(W.cv.maxTiles:GetFloat(), 0, 100000),
+		drawRadius = math.Clamp(W.cv.drawRadius:GetFloat(), 0, 20000),
+		noBudget = W.cv.noBudget:GetBool(),
 	}
 end
 
@@ -453,6 +460,8 @@ concommand.Add("vwater_status", function()
 	local st = VWaterNative.Stats()
 	log("game thread %.3f ms a frame drawing, %.3f ms a scan; %d tiles, %d wave tiles, %d vertices, %.2f ms per update on %d threads; %d bodies",
 		W.perf.draw * 1000, W.perf.scan * 1000, st.tilesTotal, st.tiles, st.verts, st.ms, st.threads or 1, st.bodies)
+	log("update %.2f ms, of the simulation %.2f ms (bodies %.2f, waves %.2f, foam %.2f) in %d steps; %d tiles simulated",
+		st.ms, st.simMs or 0, st.bodyMs or 0, st.waveMs or 0, st.foamMs or 0, st.simSteps or 0, st.simTiles or 0)
 	log("depth known for %d of %d tiles", W.Depth.done or 0, W.Depth.total or 0)
 	log("floating things: %s", not s.floating and "not pushed (off)"
 		or (not W.Float.Listens() and "not pushed (you are not hosting, or the server lacks the addon)")
@@ -460,4 +469,20 @@ concommand.Add("vwater_status", function()
 	log("draw calls %d, refraction %s, reflection %s, render thread %s%s; %d drops in the air", st.draws,
 		tostring(st.refraction), tostring(st.reflection), st.jobsOnRenderThread and "separate" or "same",
 		st.renderError ~= "" and (", error: " .. st.renderError) or "", W.Splash.Count())
+end)
+
+-- vwater_show_stats: where the water's time goes
+hook.Add("HUDPaint", "VWater_Stats", function()
+	if not W.cv.showStats:GetBool() or not VWaterNative or not W.Native.ok then return end
+	local st = VWaterNative.Stats()
+	local lines = {
+		string.format("Vanilla Water: %.1f ms an update (%d vertices, %d wave tiles drawn)", st.ms, st.verts, st.tiles),
+		string.format("simulation %.1f ms in %d steps: bodies %.1f, waves %.1f, foam %.1f   (%d tiles, %d asleep, %d bodies, %d threads)",
+			st.simMs or 0, st.simSteps or 0, st.bodyMs or 0, st.waveMs or 0, st.foamMs or 0, st.simTiles or 0, st.simSleeping or 0, st.bodies or 0, st.threads or 1),
+		string.format("mesh and the rest %.1f ms; game thread %.2f ms a frame drawing", math.max(0, st.ms - (st.simMs or 0)), W.perf.draw * 1000),
+	}
+	for i, l in ipairs(lines) do
+		draw.SimpleText(l, "DermaDefault", 11, 41 + i * 15, Color(0, 0, 0, 200))
+		draw.SimpleText(l, "DermaDefault", 10, 40 + i * 15, Color(255, 255, 255))
+	end
 end)

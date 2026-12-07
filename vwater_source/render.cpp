@@ -145,10 +145,17 @@ float4 ps_main(PSIn i) : COLOR {
 	float p1 = tex2D(sFoam, fuv + cMotion.xy * cEye.w * 0.15).r;
 	float p2 = tex2D(sFoam, fuv * 2.7 + 0.37 - cMotion.zw * cEye.w * 0.1).r;
 	float thick = max(saturate(i.foam), shore);
-	float cover = saturate((p1 * 0.6 + p2 * 0.4 - 0.85 + thick * 1.1) * 2.2) * saturate(thick * 4) * 0.9;
-	float3 foamColor = float3(0.86, 0.9, 0.92) * saturate(cDeep.w * 0.85 + 0.08 + cSun.w * 0.12);
+	float lace = p1 * 0.6 + p2 * 0.4;
+	float cover = saturate((lace - 0.85 + thick * 1.1) * 3.2) * saturate(thick * 4) * 0.95;
+	float3 foamColor = float3(0.78, 0.83, 0.86) * saturate(cDeep.w * 0.85 + 0.08 + cSun.w * 0.12);
+	// a wake's water is full of fine bubbles: light turquoise around and between the foam,
+	// and the thickest foam (the prop wash) brighter than the rest
+	float lit = saturate(cDeep.w * 0.85 + 0.08 + cSun.w * 0.12);
+	float aerated = saturate(thick * 1.6) * (1 - cover) * (0.25 + p2 * 0.6);
+	above = lerp(above, float3(0.22, 0.62, 0.6) * (0.5 + lit * 0.6), aerated);
+	foamColor *= 0.72 + 0.26 * saturate(lace + thick * 0.35);
 	above = lerp(above, foamColor, cover);
-	alphaAbove = max(alphaAbove, cover);
+	alphaAbove = max(alphaAbove, max(cover, aerated * 0.8));
 
 	float fog = saturate((dist - cFog.x) / max(cFog.y - cFog.x, 1)) * cFogColor.w;
 	above = lerp(above, cFogColor.rgb, fog);

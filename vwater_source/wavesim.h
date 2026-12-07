@@ -68,6 +68,8 @@ struct Settings {
 	int maxTiles = 1500;                // simulated tiles at most
 	float foam = 1.0f;                  // how much foam is made (multiplier; 0: none)
 	float foamLife = 5.0f;              // about how long full foam takes to fade, s
+	bool sleepTiles = true;             // tiles at rest under a body that holds still are not stepped
+	bool replayBodies = true;           // a big body that hardly moves puts the same push down for a few steps, not made anew each
 	bool keepRasters = true;            // big bodies keep their footprint's raster while they only move (false: made anew each step)
 	int maxBodyCells = 288;             // footprints wider than this many cells (4 units) are left out (0: no limit but kHardBodyCells)
 };
@@ -77,6 +79,8 @@ struct Stats {
 	int bodies = 0;                     // bodies pushing the water
 	int steps = 0;                      // steps in the last advance
 	double ms = 0;                      // time of the last advance
+	int sleeping = 0;                   // of the tiles, those at rest under a body that is still
+	double bodyMs = 0, waveMs = 0, foamMs = 0;  // ...and of it: bodies pushing, the waves, the foam
 };
 
 class Sim {

@@ -734,6 +734,10 @@ LUA_FUNCTION(Native_Stats) {
 	num("simTiles", s.simTiles);
 	num("bodies", s.bodies);
 	num("simMs", s.simMs);
+	num("bodyMs", s.bodyMs);
+	num("simSleeping", s.simSleeping);
+	num("waveMs", s.waveMs);
+	num("foamMs", s.foamMs);
 	num("simSteps", s.simSteps);
 	num("threads", s.threads);
 	num("staticMeshes", s.staticMeshes);
@@ -771,7 +775,7 @@ GMOD_MODULE_OPEN() {
 		LUA->PushCFunction(f.second);
 		LUA->SetField(-2, f.first);
 	}
-	LUA->PushNumber(9);  // the addon checks it (cl_native.lua)
+	LUA->PushNumber(10);  // the addon checks it (cl_native.lua)
 	LUA->SetField(-2, "Version");
 	LUA->SetField(-2, "VWaterNative");
 	LUA->Pop();

@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <unordered_map>
@@ -85,12 +87,20 @@ constexpr float kFadeTau = 0.3f;       // s: the push of a body that has gone (r
 constexpr float kQuietAmp = 0.01f;     // units: a tile lower than this (half the least drawn)...
 constexpr float kQuietRate = 0.004f;   // ...changing less than this a step...
 constexpr int kQuietSteps = 90;        // ...for this many steps stops being simulated
+constexpr long long kParCells = 20000;  // a body footprint of this many cells is made and pushed on the pool's threads
+constexpr int kSleepSteps = 30;        // a tile under a body, changing less than kQuietRate a step, with that body's push the same, for this many steps...
+constexpr float kSleepRate = 0.05f;   // (a tile changing less than this a step, with its push as steady, is at rest, to what can be seen)
+constexpr float kSleepStep = 0.004f;   // (the same: no more than this from one step's push to the next)
+constexpr float kSleepDrift = 0.05f;   // ...sleeps, until the push is this far from what it was when it fell asleep
 constexpr float kSpread = 0.008f;      // waves this high near a side wake the tile beyond it
 constexpr float kSub = kCell * 0.5f;   // bodies are rasterised at 2 x 2 samples a cell
 constexpr float kDeepFade = 16.0f;     // a part wholly under water pushes less: exp(-depth / this)
 constexpr int kStampMinCells = 16384;  // footprints of at least this many cells keep their raster between steps
 constexpr float kStampZ = 0.25f;       // units: a kept raster is used while the body's height stays this close
 constexpr float kStampSlip = 0.4f;     // units: ...and its turning moves no point of it more than this
+constexpr int kReplayMinCells = 30000;  // a footprint of this many cells (4 units) or more is put down again, when it hardly moves
+constexpr int kReplayMax = 5;           // ...for this many steps at most, after the one it was made in
+constexpr float kReplayMove = 0.3f;     // ...while it has moved less than this (units), and turned less than this over its radius
 constexpr int kHardBodyCells = 2048;   // ...whatever the setting: a footprint this wide (8192 units) takes 270 MB to work on
 constexpr int kHistory = 8;            // body samples kept for interpolation
 constexpr int kMaxSteps = 6;           // steps an advance takes at most (keeps real time down to 10 fps)
@@ -125,8 +135,15 @@ constexpr float kMergeSeen = 120.0f;   // from this one a gap shows the water's 
 constexpr int kMaxGroupCells = 200000; // a bigger cluster's grid than this: each on its own
 constexpr float kFoamQuantum = 0.3f;   // foam of a breaking cell that makes one fleck
 constexpr int kFoamEvery = 2;          // steps between moving the flecks and drawing them anew
-constexpr size_t kMaxFlecks = 6000;
-constexpr float kFoamWidest = 14.0f;   // units of radius a fleck spreads to at most
+constexpr size_t kMaxFlecks = 60000;   // shed between two foam updates, at most
+constexpr float kFoamWidest = 14.0f;   // units of radius a fleck spreads to at most (a ship's wash: more)
+constexpr float kWashSize = 160.0f;    // units: bodies this long or less leave no wash...
+constexpr float kWashMax = 3.5f;       // ...it grows with their size to this many times
+constexpr float kWashRate = 3.0f;      // flecks a second from each cell of the stern, per size above one
+constexpr float kWashSpread = 10.0f;   // units/s a wash fleck wanders off by, and a bit more at speed
+constexpr float kWashArms = 0.12f;     // share of the throw sideways that a big body's arms go on with
+constexpr float kWashWidest = 36.0f;   // units of radius a wash fleck spreads to at most
+constexpr float kFoamCap = 2.5f;       // thickness: past 1 it is all white, but what it spreads thin from stays foam
 constexpr float kFoamMin = 0.02f;      // thinner foam than this lets a quiet tile go
 
 int64_t key3(int a, int b, int c) {
@@ -210,8 +227,18 @@ struct Sim::Impl {
 		alignas(16) float head[kN * kN]; // what bodies push with this step
 		alignas(16) float dip[kN * kN];  // drawn = h - dip: bodies' dips pulled inside their waterlines
 		bool hasHead = false;
+		// Under a body that holds still the surface is at rest too: asleep, such a tile is not
+		// stepped, until its push moves or waves come at it from a side.
+		float stir = 0;  // how far its surface moved last step, at most
+		bool sleep = false, hadHead = false, headMoved = false;
+		int still = 0;
+		alignas(16) float headPrev[kN * kN];  // the push (head, dip) it had the step before, or as it fell asleep
+		alignas(16) float dipPrev[kN * kN];
 		float amp = 0;                   // largest drawn |h - dip|
-		float foam[kN * kN];             // what is drawn, 0 to 1: the flecks over each cell
+		float foam[kN * kN];             // what is drawn, 0 to 1: the foam over each cell
+		float fu[kN * kN], fv[kN * kN];  // the foam's velocity, units/s
+		float fdx[kN * kN], fdy[kN * kN];  // ...the drift it settles to
+		float frate[kN * kN];            // how fast it thins, per second
 		float froth[kN * kN];            // what breaking waves have gathered towards a fleck
 		float foamTop = 0;               // the largest drawn
 		uint16_t caps[kN];               // cells (a row each) shedding foam this step
@@ -262,6 +289,18 @@ struct Sim::Impl {
 			std::vector<float> subP, subS;
 		};
 		std::unordered_map<int, Stamp> stamps;
+		// ...and one that hardly moves puts the same push down a few steps over: what it added
+		// to each tile (head, dip), as it was made for the poses below.
+		struct Replay {
+			bool valid = false;
+			int age = 0;                 // steps it has been put down again
+			float sig = 0;               // the settings it was made under
+			float radius = 1;
+			std::vector<Mat34> mats;
+			std::vector<int> tile;       // the tiles, and per tile 2 kN kN numbers: head, then dip
+			std::vector<float> data;
+		};
+		Replay replay;
 	};
 	std::unordered_map<int, Body> bodies;
 	struct Impulse {
@@ -282,9 +321,9 @@ struct Sim::Impl {
 		float age, spent;                // seconds, and the share of its life gone
 		float pace;                      // how fast it goes, over settings.foamLife
 		int tile;
+		float widest;                    // the radius it spreads to at most
 	};
 	std::vector<Fleck> flecks;
-	size_t oldest = 0;                   // the next to give way when there are too many
 	float churn = 0;                     // s: turns the swirls over
 	int foamWait = 0;                    // steps since the foam was last drawn
 	uint32_t seed = 0x2545F491u;
@@ -354,7 +393,16 @@ struct Sim::Impl {
 		std::memset(S.hp, 0, sizeof S.hp);
 		std::memset(S.head, 0, sizeof S.head);
 		std::memset(S.dip, 0, sizeof S.dip);
+		std::memset(S.headPrev, 0, sizeof S.headPrev);
+		std::memset(S.dipPrev, 0, sizeof S.dipPrev);
+		S.sleep = S.hadHead = S.headMoved = false;
+		S.still = 0;
 		std::memset(S.foam, 0, sizeof S.foam);
+		std::memset(S.fu, 0, sizeof S.fu);
+		std::memset(S.fv, 0, sizeof S.fv);
+		std::memset(S.fdx, 0, sizeof S.fdx);
+		std::memset(S.fdy, 0, sizeof S.fdy);
+		std::memset(S.frate, 0, sizeof S.frate);
 		std::memset(S.froth, 0, sizeof S.froth);
 		S.foamTop = 0;
 		S.tile = tile;
@@ -400,16 +448,21 @@ struct Sim::Impl {
 	}
 
 	// A new fleck of foam at (x, y), if that is water. life: its own, over settings.foamLife.
-	void shed(int plane, float x, float y, float u, float v, float amount, float radius, float life) {
+	void shed(int plane, float x, float y, float u, float v, float amount, float radius, float life, float spread = kFoamDrift,
+	          float widest = kFoamWidest, float dirx = 0.0f, float diry = 0.0f) {
 		const float gx = x / kCell, gy = y / kCell;
 		int lx, ly;
 		int t = tileOf(plane, static_cast<int>(std::floor(gx + 0.5f)), static_cast<int>(std::floor(gy + 0.5f)), lx, ly);
 		if (t < 0 || !tiles[t].water[ly * kN + lx]) return;
-		const float a = rnd(0.0f, 6.2831853f), d = rnd(0.2f, 1.0f) * kFoamDrift;
+		// (given a way to go: that way, give or take; else none, for wandering cancels out in a field)
+		float a = 0, d = 0;
+		if (dirx != 0.0f || diry != 0.0f) {
+			a = std::atan2(diry, dirx) + rnd(-0.35f, 0.35f);
+			d = rnd(0.6f, 1.0f) * spread;
+		}
 		const Fleck f = { gx, gy, u, v, std::cos(a) * d, std::sin(a) * d, std::min(amount, 1.0f), radius, 0.0f, 0.0f,
-		                  1.0f / std::max(life, 0.05f), t };
+		                  1.0f / std::max(life, 0.05f), t, widest };
 		if (flecks.size() < kMaxFlecks) flecks.push_back(f);
-		else flecks[oldest++ % kMaxFlecks] = f;
 	}
 
 	// The tile (cx, cy), cells from the low corner of `tile` and less than a tile outside
@@ -422,98 +475,231 @@ struct Sim::Impl {
 		return tiles[t].water[k] ? t : -1;
 	}
 
-	// Moves the flecks on by dt and draws the tiles' foam anew from them. Foam is slow, so
-	// this is not done every step: in between, the tiles keep what was drawn.
+	// Foam is a field: a thickness in every cell (foam), carried by its own velocity (fu, fv),
+	// which settles to a drift (fdx, fdy), and fading at a rate (frate). It is moved on by
+	// dt: each cell's foam goes where it is carried, split between the four cells it lands
+	// among, and what the water's swirls and slopes do to it is what shapes the wake into
+	// streaks and curls. Flecks shed since last time are then put down. Foam is slow, so
+	// this is not done every step.
+	static constexpr int kCh = 6;        // foam, then velocity (2), drift (2) and fade rate, each times the foam
+	std::vector<float> foamAcc;          // per slot, kCh * kN * kN: foam arriving
+	std::vector<int> hotSlots;
+	std::vector<char> hotFlag;
+
 	void floatFoam(float dt) {
-		if (settings.foam <= 0) flecks.clear();
-		for (int tile : active) std::memset(slots[tiles[tile].slot]->foam, 0, sizeof Slot::foam);
-		const float life = std::max(settings.foamLife, 0.1f);
-		const float keepV = std::exp(-dt / kFoamDrag);
-		churn = std::fmod(churn + dt, 1000.0f);
-		size_t keep = 0;
-		for (size_t n = 0; n < flecks.size(); ++n) {
-			Fleck f = flecks[n];
-			f.age += dt;
-			f.spent += dt * f.pace / life;
-			if (f.spent >= 1.0f) continue;
-			const float radius = std::min(f.radius + kFoamGrow * std::sqrt(f.age), kFoamWidest);
-			const float left = 1.0f - f.spent;
-			// (thinning as it spreads and ages)
-			const float thin = f.radius / radius;
-			const float amount = f.amount * left * std::sqrt(left * thin * std::sqrt(thin));
-			if (amount < kFoamMin) continue;
-
-			const Tile* T = &tiles[f.tile];
-			int cx = static_cast<int>(std::floor(f.x + 0.5f)) - T->gx * kN, cy = static_cast<int>(std::floor(f.y + 0.5f)) - T->gy * kN;
-			// pushed by the surface: off hulls and down the sides of waves
-			auto surface = [&](int x, int y, float& head) {
-				int k = 0;
-				const Slot* S = nodeAt(f.tile, x, y, k);
-				head = S ? S->head[k] : 0.0f;
-				return S ? S->h[k] + head : 0.0f;
-			};
-			float h0, h1, h2, h3;
-			const float s0 = surface(cx - 1, cy, h0), s1 = surface(cx + 1, cy, h1);
-			const float s2 = surface(cx, cy - 1, h2), s3 = surface(cx, cy + 1, h3);
-			const float per = dt / (2.0f * kCell);
-			f.u = f.du + (f.u - f.du) * keepV - (kFoamSlide * (s1 - s0) + kFoamShove * (h1 - h0)) * per;
-			f.v = f.dv + (f.v - f.dv) * keepV - (kFoamSlide * (s3 - s2) + kFoamShove * (h3 - h2)) * per;
-			f.u = std::clamp(f.u, -150.0f, 150.0f);
-			f.v = std::clamp(f.v, -150.0f, 150.0f);
-			// along x, then y, so that it slides along walls
-			int k = 0;
-			const float wx = f.x * kCell, wy = f.y * kCell;
-			const float flowX = kFoamEddy * std::sin(wy * 0.11f + 1.7f * std::sin(wx * 0.047f) + churn * 0.35f) +
-			                    kFoamGather * std::sin(wx * 0.19f + 2.3f * std::sin(wy * 0.083f + churn * 0.11f));
-			const float flowY = kFoamEddy * std::sin(wx * 0.097f + 1.9f * std::sin(wy * 0.053f) - churn * 0.29f) +
-			                    kFoamGather * std::sin(wy * 0.17f + 2.1f * std::sin(wx * 0.071f - churn * 0.13f));
-			float to = f.x + (f.u + flowX) * dt / kCell;
-			int tx = static_cast<int>(std::floor(to + 0.5f)) - T->gx * kN;
-			if (tx == cx || wetAt(f.tile, tx, cy, k) >= 0) { f.x = to; cx = tx; }
-			else f.u = f.du = 0;
-			to = f.y + (f.v + flowY) * dt / kCell;
-			int ty = static_cast<int>(std::floor(to + 0.5f)) - T->gy * kN;
-			if (ty == cy || wetAt(f.tile, cx, ty, k) >= 0) { f.y = to; cy = ty; }
-			else f.v = f.dv = 0;
-			if (cx < 0 || cy < 0 || cx >= kN || cy >= kN) {
-				const int t = wetAt(f.tile, cx, cy, k);
-				if (t < 0) continue;
-				f.tile = t;
-				T = &tiles[t];
+		if (settings.foam <= 0) {
+			flecks.clear();
+			for (int tile : active) {
+				Slot& S = *slots[tiles[tile].slot];
+				std::memset(S.foam, 0, sizeof S.foam);
+				S.foamTop = 0;
 			}
-			flecks[keep++] = f;
+			return;
+		}
+		constexpr int kCells = kN * kN;
+		// which tiles have foam, and which neighbours of theirs it reaches
+		std::vector<int> src;
+		for (int tile : active)
+			if (slots[tiles[tile].slot]->foamTop >= kFoamMin * 0.5f) src.push_back(tile);
+		for (int tile : src) {
+			const Slot* S = slots[tiles[tile].slot].get();
+			for (int n = 0; n < 9; ++n) {
+				const int t = tiles[tile].nb[n];
+				if (n == 4 || t < 0 || tiles[t].slot >= 0) continue;
+				const int dx = n % 3 - 1, dy = n / 3 - 1;
+				float edge = 0;  // (the foam on the side facing it)
+				for (int i = 0; i < kN; ++i) {
+					const int x = dx < 0 ? 0 : (dx > 0 ? kN - 1 : i), y = dy < 0 ? 0 : (dy > 0 ? kN - 1 : i);
+					edge = std::max(edge, S->foam[y * kN + x]);
+					if (dx != 0 && dy != 0) break;
+				}
+				if (edge >= kFoamMin) activate(t);
+			}
+		}
+		hotSlots.clear();
+		hotFlag.assign(slots.size(), 0);
+		for (int tile : src) {
+			hotSlots.push_back(tiles[tile].slot);
+			hotFlag[tiles[tile].slot] = 1;
+		}
+		for (int tile : active) {
+			const int s = tiles[tile].slot;
+			if (hotFlag[s]) continue;
+			// (only those foam can arrive on)
+			bool closeBy = false;
+			for (int n = 0; n < 9 && !closeBy; ++n) {
+				const int t = tiles[tile].nb[n];
+				closeBy = n != 4 && t >= 0 && tiles[t].slot >= 0 && slots[tiles[t].slot]->foamTop >= kFoamMin * 0.5f;
+			}
+			if (closeBy) {
+				hotSlots.push_back(s);
+				hotFlag[s] = 1;
+			}
+		}
+		if (foamAcc.size() < slots.size() * kCh * kCells) foamAcc.resize(slots.size() * kCh * kCells);
+		for (int s : hotSlots) std::fill_n(foamAcc.data() + static_cast<size_t>(s) * kCh * kCells, kCh * kCells, 0.0f);
 
+		const float keepV = std::exp(-dt / kFoamDrag);
+		const float per = dt / (2.0f * kCell);
+		churn = std::fmod(churn + dt, 1000.0f);
+		struct Swirl { float a, b, pa, pb, amp; };
+		const Swirl swirls[3] = { { 0.047f, 0.053f, churn * 0.11f, -churn * 0.13f, 5.0f * kFoamEddy / 6.0f },
+		                          { 0.11f, 0.097f, 1.7f + churn * 0.35f, 0.4f - churn * 0.29f, kFoamEddy },
+		                          { 0.19f, 0.17f, 2.3f - churn * 0.21f, 1.1f + churn * 0.27f, kFoamGather } };
+		auto accAt = [&](int slot, int ch, int k) -> float& { return foamAcc[(static_cast<size_t>(slot) * kCh + ch) * kCells + k]; };
+		auto give = [&](int slot, int k, float m, float u, float v, float dx, float dy, float r) {
+			accAt(slot, 0, k) += m;
+			accAt(slot, 1, k) += m * u;
+			accAt(slot, 2, k) += m * v;
+			accAt(slot, 3, k) += m * dx;
+			accAt(slot, 4, k) += m * dy;
+			accAt(slot, 5, k) += m * r;
+		};
+		// A tile's foam goes to its own cells and its neighbours': tiles three apart (in x and y)
+		// share none of them, so each ninth of the tiles can go on its own threads, in a fixed
+		// order, and the water is the same on any number of threads.
+		auto scatter = [&](int tile) {
+			const Tile& T = tiles[tile];
+			const Slot& S = *slots[T.slot];
+			// (the swirls are products of a function of x and one of y: those once a column or a row)
+			float sinX[3][kN], cosX[3][kN], sinY[3][kN], cosY[3][kN];
+			for (int m = 0; m < 3; ++m)
+				for (int i = 0; i < kN; ++i) {
+					const float a = swirls[m].a * (T.gx * kN + i) * kCell + swirls[m].pa, b = swirls[m].b * (T.gy * kN + i) * kCell + swirls[m].pb;
+					sinX[m][i] = std::sin(a); cosX[m][i] = std::cos(a);
+					sinY[m][i] = std::sin(b); cosY[m][i] = std::cos(b);
+				}
+			for (int y = 0; y < kN; ++y)
+				for (int x = 0; x < kN; ++x) {
+					const int k = y * kN + x;
+					const float d = S.foam[k];
+					if (d < kFoamMin * 0.5f) continue;
+					// pushed by the surface: off hulls and down the sides of waves
+					auto surface = [&](int cx, int cy, float& head) {
+						int kk = 0;
+						const Slot* N = (cx >= 0 && cy >= 0 && cx < kN && cy < kN) ? &S : nodeAt(tile, cx, cy, kk);
+						if (N == &S) kk = cy * kN + cx;
+						head = N ? N->head[kk] : 0.0f;
+						return N ? N->h[kk] + head : 0.0f;
+					};
+					float h0, h1, h2, h3;
+					const float s0 = surface(x - 1, y, h0), s1 = surface(x + 1, y, h1);
+					const float s2 = surface(x, y - 1, h2), s3 = surface(x, y + 1, h3);
+					const float du = S.fdx[k], dv = S.fdy[k];
+					float u = du + (S.fu[k] - du) * keepV - (kFoamSlide * (s1 - s0) + kFoamShove * (h1 - h0)) * per;
+					float v = dv + (S.fv[k] - dv) * keepV - (kFoamSlide * (s3 - s2) + kFoamShove * (h3 - h2)) * per;
+					u = std::clamp(u, -150.0f, 150.0f);
+					v = std::clamp(v, -150.0f, 150.0f);
+					// the water's swirls: a stream function's, so they stir the foam and never bunch it
+					float flowX = 0, flowY = 0;
+					for (int m = 0; m < 3; ++m) {
+						flowX += swirls[m].amp * sinX[m][x] * cosY[m][y];
+						flowY -= swirls[m].amp * (swirls[m].a / swirls[m].b) * cosX[m][x] * sinY[m][y];
+					}
+					// where it goes, a cell at most
+					const float mx = std::clamp((u + flowX) * dt / kCell, -0.95f, 0.95f);
+					const float my = std::clamp((v + flowY) * dt / kCell, -0.95f, 0.95f);
+					const int ox = mx < 0 ? -1 : 0, oy = my < 0 ? -1 : 0;
+					const float fx = mx - ox, fy = my - oy;
+					const float w4[4] = { (1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy };
+					const float rate = S.frate[k];
+					float stay = 0;
+					for (int q = 0; q < 4; ++q) {
+						const float m = d * w4[q];
+						if (m <= 0) continue;
+						const int cx = x + ox + (q & 1), cy = y + oy + (q >> 1);
+						int dk = 0, dslot = T.slot;
+						if (cx >= 0 && cy >= 0 && cx < kN && cy < kN) {
+							dk = cy * kN + cx;
+							if (!T.water[dk]) { stay += m; continue; }
+						} else {
+							const int t = wetAt(tile, cx, cy, dk);
+							if (t < 0 || tiles[t].slot < 0) { stay += m; continue; }
+							dslot = tiles[t].slot;
+							if (!hotFlag[dslot]) { stay += m; continue; }
+						}
+						give(dslot, dk, m, u, v, du, dv, rate);
+					}
+					if (stay > 0) give(T.slot, k, stay, u * 0.5f, v * 0.5f, du, dv, rate);
+				}
+		};
+#ifdef FOAMSERIAL
+		if (true) {
+#else
+		if (src.size() < 48) {
+#endif
+			for (int tile : src) scatter(tile);
+		} else {
+			std::vector<int> ninth[9];
+			for (int tile : src) ninth[((tiles[tile].gx % 3 + 3) % 3) * 3 + (tiles[tile].gy % 3 + 3) % 3].push_back(tile);
+			for (const auto& group : ninth)
+				share(static_cast<int>(group.size()), 4, [&](int first, int last, int) {
+					for (int i = first; i < last; ++i) scatter(group[i]);
+				});
+		}
+		// what arrived is now what is there; it fades
+		share(static_cast<int>(hotSlots.size()), 16, [&](int first, int last, int) {
+		for (int hi = first; hi < last; ++hi) {
+			const int s = hotSlots[hi];
+			Slot& S = *slots[s];
+			const Tile& T = tiles[S.tile];
+			for (int k = 0; k < kCells; ++k) {
+				const float D = accAt(s, 0, k);
+				float d = D - accAt(s, 5, k) / std::max(D, 1e-6f) * dt;
+				d = std::min(d, kFoamCap);
+				if (d < kFoamMin * 0.5f || !T.water[k]) {
+					S.foam[k] = S.fu[k] = S.fv[k] = S.fdx[k] = S.fdy[k] = S.frate[k] = 0.0f;
+					continue;
+				}
+				const float inv = 1.0f / D;
+				S.foam[k] = d;
+				S.fu[k] = accAt(s, 1, k) * inv;
+				S.fv[k] = accAt(s, 2, k) * inv;
+				S.fdx[k] = accAt(s, 3, k) * inv;
+				S.fdy[k] = accAt(s, 4, k) * inv;
+				S.frate[k] = accAt(s, 5, k) * inv;
+			}
+		}
+		});
+
+		// the flecks shed since: put down where they are
+		const float life = std::max(settings.foamLife, 0.1f);
+		for (const Fleck& f : flecks) {
+			const float radius = std::min(f.widest, f.radius * (f.widest > kFoamWidest ? 1.5f : 1.25f));
+			const float amount = f.amount;
+			const float rate = amount / (std::max(1.0f / f.pace, 0.05f) * life);
+			const Tile* T = &tiles[f.tile];
 			const float px = f.x - T->gx * kN, py = f.y - T->gy * kN, rc = radius / kCell, inv = 1.0f / (rc * rc);
 			const int x0 = static_cast<int>(std::ceil(px - rc)), x1 = static_cast<int>(std::floor(px + rc));
 			const int y0 = static_cast<int>(std::ceil(py - rc)), y1 = static_cast<int>(std::floor(py + rc));
-			if (x0 >= 0 && y0 >= 0 && x1 < kN && y1 < kN) {  // (all on its own tile: most are)
-				Slot* S = activate(f.tile);
-				if (!S) continue;
-				for (int y = y0; y <= y1; ++y)
-					for (int x = x0; x <= x1; ++x) {
-						const float w = 1.0f - ((x - px) * (x - px) + (y - py) * (y - py)) * inv;
-						const float c = std::max(0.0f, amount * std::min(1.0f, w * 1.5f)) * T->water[y * kN + x];
-						S->foam[y * kN + x] += c * (1.0f - S->foam[y * kN + x]);
-					}
-				continue;
-			}
 			for (int y = y0; y <= y1; ++y)
 				for (int x = x0; x <= x1; ++x) {
 					const float w = 1.0f - ((x - px) * (x - px) + (y - py) * (y - py)) * inv;
 					const float c = amount * std::min(1.0f, w * 1.5f);
 					if (c < kFoamMin * 0.5f) continue;
+					int k = 0;
 					const int t = wetAt(f.tile, x, y, k);
 					if (t < 0) continue;
 					Slot* S = activate(t);
 					if (!S) continue;
-					S->foam[k] += c * (1.0f - S->foam[k]);
+					const float d0 = S->foam[k], m = c * (1.0f - d0 / kFoamCap);
+					if (m <= 0.0f) continue;
+					const float d1 = d0 + m;
+					S->fu[k] = (S->fu[k] * d0 + f.u * m) / d1;
+					S->fv[k] = (S->fv[k] * d0 + f.v * m) / d1;
+					S->fdx[k] = (S->fdx[k] * d0 + f.du * m) / d1;
+					S->fdy[k] = (S->fdy[k] * d0 + f.dv * m) / d1;
+					S->frate[k] = (S->frate[k] * d0 + rate * m) / d1;
+					S->foam[k] = d1;
 				}
 		}
-		flecks.resize(keep);
-		for (int tile : active) {
-			Slot& S = *slots[tiles[tile].slot];
-			S.foamTop = *std::max_element(S.foam, S.foam + kN * kN);
-		}
+		flecks.clear();
+		share(static_cast<int>(active.size()), 64, [&](int first, int last, int) {
+			for (int i = first; i < last; ++i) {
+				Slot& S = *slots[tiles[active[i]].slot];
+				S.foamTop = *std::max_element(S.foam, S.foam + kN * kN);
+			}
+		});
 	}
 
 	// Where cell (cx, cy) of `tile`'s neighbourhood (cx, cy in [-kR, kN + kR)) is kept: its
@@ -544,7 +730,7 @@ struct Sim::Impl {
 	float foamAt(int tile, int cx, int cy) const {
 		int k = 0;
 		const Slot* S = nodeAt(tile, cx, cy, k);
-		return S ? S->foam[k] : 0.0f;
+		return S ? std::min(S->foam[k], 1.0f) : 0.0f;
 	}
 
 	// Mirror positions for the dry pad cells of every tile next to land.
@@ -670,6 +856,8 @@ struct Sim::Impl {
 				const float facing = along > 1.0f ? (nx * mo.vx + ny * mo.vy) / along : 0.0f;
 				const float cover = std::min(1.0f, cellR[c] / 3.0f);
 				const float x = (cx0 + i) * kCell, y = (cy0 + j) * kCell;
+				// a big body's wake is wider and lasts longer (a ship's: many lengths)
+				const float size = std::clamp(std::max(w, hgt) * kCell / kWashSize, 1.0f, kWashMax);
 				// (whole flecks, and the fraction left over by chance)
 				int count = static_cast<int>(often * cover * kFoamShed * (0.6f + std::max(facing, 0.0f)) + rnd());
 				for (int q = 0; q < count; ++q) {
@@ -677,8 +865,12 @@ struct Sim::Impl {
 					const bool arm = rnd() < 0.6f;
 					const float out = mo.speed * kFoamOut * (arm ? rnd(0.95f, 1.2f) : rnd(0.2f, 0.9f));
 					const float on = 0.12f * std::max(facing, 0.0f), off = rnd(1.0f, 5.0f);
+					// (a big body's arms go on spreading, as the two lines of a V, and last longer)
+					const float keep = arm && size > 1.0f ? kWashArms * out : kFoamDrift * 1.6f;
 					shed(plane, x + nx * off + rnd(-2.0f, 2.0f), y + ny * off + rnd(-2.0f, 2.0f), nx * out + mo.vx * on,
-					     ny * out + mo.vy * on, thick * rnd(0.45f, 0.95f), rnd(3.5f, 7.0f), arm ? rnd(0.6f, 1.5f) : rnd(0.3f, 1.1f));
+					     ny * out + mo.vy * on, thick * rnd(0.45f, 0.95f), rnd(3.5f, 7.0f),
+					     (arm ? rnd(0.6f, 1.5f) : rnd(0.3f, 1.1f)) * (arm ? 1.0f + 0.5f * (size - 1.0f) : 1.0f), keep,
+					     arm && size > 1.0f ? kWashWidest * 0.6f : kFoamWidest, nx, ny);
 				}
 				if (facing > -0.35f) continue;
 				count = static_cast<int>(often * cover * kFoamChurn * -facing + rnd());
@@ -687,6 +879,19 @@ struct Sim::Impl {
 					shed(plane, x + nx * off + rnd(-4.0f, 4.0f), y + ny * off + rnd(-4.0f, 4.0f),
 					     mo.vx * drag + rnd(-stir, stir), mo.vy * drag + rnd(-stir, stir), thick * rnd(0.5f, 1.0f), rnd(4.0f, 8.0f),
 					     rnd(0.2f, 0.75f));
+				}
+				if (size <= 1.0f) continue;
+				// the wash: big, slow, long-lived flecks that spread out behind the stern
+				count = static_cast<int>(often * cover * kWashRate * -facing * (size - 1.0f) + rnd());
+				for (int q = 0; q < count; ++q) {
+					const float drag = rnd(0.25f, 0.7f), off = rnd(2.0f, 14.0f);
+					const float spread = (kWashSpread + 0.04f * mo.speed) * rnd(0.5f, 1.0f);
+					// (each side of the stern spreads its own way: the wake widens)
+					const float px = -mo.vy / std::max(along, 1.0f), py = mo.vx / std::max(along, 1.0f);
+					const float side = (i - 0.5f * w) * px + (j - 0.5f * hgt) * py < 0.0f ? -1.0f : 1.0f;
+					shed(plane, x + nx * off + rnd(-4.0f, 4.0f), y + ny * off + rnd(-4.0f, 4.0f), mo.vx * drag, mo.vy * drag,
+					     thick * rnd(0.6f, 1.0f), rnd(13.0f, 20.0f), rnd(1.7f, 3.0f) * size, spread * 0.35f, kWashWidest, px * side,
+					     py * side);
 				}
 			}
 	}
@@ -935,6 +1140,20 @@ struct Sim::Impl {
 	// Whether the raster kept in st fits the body as it is now: the same turn (to within what
 	// moves no point of it by kStampSlip), the same height, and the parts keeping their
 	// places to one another. (nx, ny): by how many samples it has moved along.
+	float replaySig() const { return settings.strength + 3.1f * settings.headMax + 7.3f * settings.depthMax + 11.0f * settings.tau + 13.0f * settings.maxBodyCells; }
+
+	bool replayFits(const Body::Replay& r, const std::vector<Mat34>& m) const {
+		if (!r.valid || r.age >= kReplayMax || r.sig != replaySig() || r.mats.size() != m.size()) return false;
+		const float turn = kReplayMove / r.radius;
+		for (size_t i = 0; i < m.size(); ++i)
+			for (int a = 0; a < 3; ++a) {
+				for (int c = 0; c < 3; ++c)
+					if (!(std::fabs(m[i].m[a][c] - r.mats[i].m[a][c]) <= turn)) return false;
+				if (!(std::fabs(m[i].m[a][3] - r.mats[i].m[a][3]) <= kReplayMove)) return false;
+			}
+		return true;
+	}
+
 	bool stampFits(const Body::Stamp& st, const std::vector<Mat34>& m, float zs, int& nx, int& ny) const {
 		if (st.sw == 0 || st.shapeVer != shapeVer || st.zs != zs || st.headMax != settings.headMax ||
 		    st.depthMax != settings.depthMax || st.mats.size() != m.size())
@@ -979,6 +1198,27 @@ struct Sim::Impl {
 		if (b.present && sh != shapes.end() && interpolate(b, t, mats)) {
 			const Motion motion = motionOf(b, mats, dt);
 			const std::vector<Part>& parts = sh->second;
+			if (settings.replayBodies && replayFits(b.replay, mats)) {
+				// the same as the last time, to what can be seen: put that down again
+				++b.replay.age;
+				const size_t per = 2 * kN * kN;
+				for (size_t i = 0; i < b.replay.tile.size(); ++i) {
+					Slot* S = activate(b.replay.tile[i]);
+					if (!S) continue;
+					const float* head = b.replay.data.data() + i * per;
+					const float* dip = head + kN * kN;
+					for (int k = 0; k < kN * kN; ++k) {
+						S->head[k] += head[k];
+						S->dip[k] += dip[k];
+					}
+					S->hasHead = true;
+				}
+				return;
+			}
+			b.replay.valid = false;
+			b.replay.tile.clear();
+			b.replay.data.clear();
+			bool replayOk = settings.replayBodies;
 			// parts in world space, and their bounds (only made when a plane needs them)
 			float x0 = 1e30f, y0 = 1e30f, z0 = 1e30f, x1 = -1e30f, y1 = -1e30f, z1 = -1e30f;
 			bool haveWorld = false;
@@ -1055,8 +1295,8 @@ struct Sim::Impl {
 					}
 				}
 				// cells: the mean of their samples (partly covered edge cells press less)
-				cellP.assign(static_cast<size_t>(w) * hgt, 0.0f);
-				cellS.assign(cellP.size(), 0.0f);
+				cellP.resize(static_cast<size_t>(w) * hgt);  // (every cell is written below)
+				cellS.resize(cellP.size());
 				{
 					const std::vector<float>& sp = *srcP;
 					const std::vector<float>& ss = *srcS;
@@ -1065,7 +1305,8 @@ struct Sim::Impl {
 					};
 					// the cells whose four samples all lie in the grid
 					const int iLo = std::max(0, (ix + 1) / 2), iHi = sw - 2 + ix < 0 ? -1 : std::min(w - 1, (sw - 2 + ix) / 2);
-					for (int j = 0; j < hgt; ++j) {
+					shareRows(w, hgt, [&](int jFirst, int jLast) {
+					for (int j = jFirst; j < jLast; ++j) {
 						const int sj = 2 * j - iy;
 						const bool rows = sj >= 0 && sj + 1 < shh;
 						int i = 0;
@@ -1088,6 +1329,7 @@ struct Sim::Impl {
 						}
 						slow(w);
 					}
+					});
 				}
 				// a big body keeps its raster for the next step
 				if (!kept && settings.keepRasters && w * hgt >= kStampMinCells) {
@@ -1112,10 +1354,26 @@ struct Sim::Impl {
 				blur(cellS, w, hgt);
 				blur(cellP, w, hgt);
 				if (joins) addHull(motion, froths, plane, cx0, cy0, w, hgt);
+				if (joins) replayOk = false;
+				recording = replayOk && w * hgt >= kReplayMinCells ? &b.replay : nullptr;
 				pushCells(b, plane, cx0, cy0, w, hgt, followS);
+				recording = nullptr;
+			}
+			if (replayOk && !b.replay.tile.empty() && !b.stamps.empty()) {
+				b.replay.valid = true;
+				b.replay.age = 0;
+				b.replay.sig = replaySig();
+				b.replay.mats = mats;
+				b.replay.radius = b.stamps.begin()->second.radius;
+			} else {
+				b.replay.tile.clear();
+				b.replay.data.clear();
 			}
 		}
-		if (!b.present) b.stamps.clear();
+		if (!b.present) {
+			b.stamps.clear();
+			b.replay = Body::Replay {};
+		}
 		// cells the body has left: what pierced them is gone at once (the water rushes in),
 		// what was under water fades with its high-pass. A body that is gone altogether
 		// (removed, out of reach) lets go over kFadeTau rather than leaving a hole at once.
@@ -1140,6 +1398,10 @@ struct Sim::Impl {
 	// The push of the cells a body is over, from cellP, cellS and cellE (w x hgt of them
 	// from (cx0, cy0)).
 	void pushCells(Body& b, int plane, int cx0, int cy0, int w, int hgt, float followS) {
+		if (settings.pool && static_cast<long long>(w) * hgt >= kParCells) {
+			pushCellsShared(b, plane, cx0, cy0, w, hgt, followS);
+			return;
+		}
 		const float k = settings.strength;
 		for (int gy = floorDiv(cy0, kN); gy <= floorDiv(cy0 + hgt - 1, kN); ++gy)
 			for (int gx = floorDiv(cx0, kN); gx <= floorDiv(cx0 + w - 1, kN); ++gx) {
@@ -1151,6 +1413,14 @@ struct Sim::Impl {
 				// this tile's part of the grid
 				const int x0 = std::max(0, cx0 - gx * kN), x1 = std::min(kN, cx0 + w - gx * kN);
 				const int y0 = std::max(0, cy0 - gy * kN), y1 = std::min(kN, cy0 + hgt - gy * kN);
+				float* recHead = nullptr;
+				float* recDip = nullptr;
+				if (recording) {
+					recording->tile.push_back(water->second);
+					recording->data.resize(recording->data.size() + 2 * kN * kN, 0.0f);
+					recHead = recording->data.data() + recording->data.size() - 2 * kN * kN;
+					recDip = recHead + kN * kN;
+				}
 				for (int y = y0; y < y1; ++y)
 					for (int x = x0; x < x1; ++x) {
 						const size_t c = static_cast<size_t>(gy * kN + y - cy0) * w + (gx * kN + x - cx0);
@@ -1171,9 +1441,115 @@ struct Sim::Impl {
 						s.e = e;
 						s.stamp = stamp;
 						addHeadAt(block->tile, y * kN + x, p + (d - s.s), e - p);
+						if (recHead && tiles[block->tile].water[y * kN + x]) {
+							recHead[y * kN + x] += p + (d - s.s);
+							recDip[y * kN + x] += e - p;
+						}
 					}
 			}
 	}
+	// The same, a tile to a thread. What is shared (the body's blocks, the tiles in use, the
+	// replay) is set up first on this one, so that the threads only write their own tile.
+	struct PushJob {
+		int tile, gx, gy, x0, x1, y0, y1;
+		int64_t key;
+		Block* block;
+		Slot* slot;
+		size_t rec;
+	};
+	std::vector<PushJob> pushJobs;
+
+	void pushCellsShared(Body& b, int plane, int cx0, int cy0, int w, int hgt, float followS) {
+		const float k = settings.strength;
+		pushJobs.clear();
+		for (int gy = floorDiv(cy0, kN); gy <= floorDiv(cy0 + hgt - 1, kN); ++gy)
+			for (int gx = floorDiv(cx0, kN); gx <= floorDiv(cx0 + w - 1, kN); ++gx) {
+				const int64_t key = key3(plane, gx, gy);
+				auto water = tileAt.find(key);
+				if (water == tileAt.end()) continue;
+				auto found = b.slow.find(key);
+				PushJob j;
+				j.tile = water->second; j.gx = gx; j.gy = gy; j.key = key;
+				j.x0 = std::max(0, cx0 - gx * kN); j.x1 = std::min(kN, cx0 + w - gx * kN);
+				j.y0 = std::max(0, cy0 - gy * kN); j.y1 = std::min(kN, cy0 + hgt - gy * kN);
+				j.block = found == b.slow.end() ? nullptr : &found->second;
+				j.slot = nullptr;
+				j.rec = 0;
+				pushJobs.push_back(j);
+			}
+		// which of those without a block have anything to push
+		std::vector<char> pushes(pushJobs.size(), 0);
+		share(static_cast<int>(pushJobs.size()), 4, [&](int first, int last, int) {
+			for (int n = first; n < last; ++n) {
+				const PushJob& j = pushJobs[n];
+				if (j.block) continue;
+				for (int y = j.y0; y < j.y1 && !pushes[n]; ++y)
+					for (int x = j.x0; x < j.x1; ++x) {
+						const size_t c = static_cast<size_t>(j.gy * kN + y - cy0) * w + (j.gx * kN + x - cx0);
+						if (cellP[c] > 0.0f || cellS[c] > 0.0f) {
+							pushes[n] = 1;
+							break;
+						}
+					}
+			}
+		});
+		// blocks, tiles and the replay's room, in order
+		size_t keep = 0;
+		for (size_t n = 0; n < pushJobs.size(); ++n) {
+			PushJob j = pushJobs[n];
+			if (recording) {
+				recording->tile.push_back(j.tile);
+				recording->data.resize(recording->data.size() + 2 * kN * kN, 0.0f);
+				j.rec = recording->tile.size() - 1;
+			}
+			if (!j.block) {
+				if (!pushes[n]) continue;
+				j.block = &b.slow[j.key];
+				j.block->tile = j.tile;
+			}
+			j.slot = activate(j.tile);
+			pushJobs[keep++] = j;
+		}
+		pushJobs.resize(keep);
+		float* rec = recording ? recording->data.data() : nullptr;
+		share(static_cast<int>(pushJobs.size()), 2, [&](int first, int last, int) {
+			for (int n = first; n < last; ++n) {
+				const PushJob& j = pushJobs[n];
+				Block* block = j.block;
+				Slot* S = j.slot;
+				const Tile& T = tiles[block->tile];
+				float* recHead = rec ? rec + j.rec * 2 * kN * kN : nullptr;
+				float* recDip = recHead ? recHead + kN * kN : nullptr;
+				for (int y = j.y0; y < j.y1; ++y)
+					for (int x = j.x0; x < j.x1; ++x) {
+						const size_t c = static_cast<size_t>(j.gy * kN + y - cy0) * w + (j.gx * kN + x - cx0);
+						const float p = cellP[c] * k, d = cellS[c] * k, e = cellE[c] * k;
+						const bool pushes = p > 0.0f || d > 0.0f;
+						Slow& s = block->cell[y * kN + x];
+						if (s.stamp == 0) {
+							if (!pushes) continue;
+							++block->live;
+						}
+						s.s += (d - s.s) * followS;
+						s.p = p;
+						s.e = e;
+						s.stamp = stamp;
+						if (!T.water[y * kN + x]) continue;
+						if (S) {
+							S->head[y * kN + x] += p + (d - s.s);
+							S->dip[y * kN + x] += e - p;
+							S->hasHead = true;
+						}
+						if (recHead) {
+							recHead[y * kN + x] += p + (d - s.s);
+							recDip[y * kN + x] += e - p;
+						}
+					}
+			}
+		});
+	}
+
+	Body::Replay* recording = nullptr;  // (what pushCells is writing down, if anything)
 
 	// Per sample: the vertical extent of one convex part, then its submerged head. Each
 	// triangle is filled a row at a time, from the run of samples its three edges leave of it,
@@ -1260,34 +1636,55 @@ struct Sim::Impl {
 			}
 	}
 
+	// f(first row, last row) over [0, hgt), on the pool's threads when the grid is big.
+	template <class F>
+	void shareRows(int w, int hgt, F&& f) {
+		if (settings.pool && static_cast<long long>(w) * hgt >= kParCells) share(hgt, 16, [&](int a, int b, int) { f(a, b); });
+		else f(0, hgt);
+	}
+
 	void blur(std::vector<float>& cell, int w, int hgt) {
-		tmp.assign(cell.size(), 0.0f);
-		for (int j = 0; j < hgt; ++j)
-			for (int i = 0; i < w; ++i) {
-				float c = cell[j * w + i] * 2.0f;
-				if (i > 0) c += cell[j * w + i - 1];
-				if (i + 1 < w) c += cell[j * w + i + 1];
-				tmp[j * w + i] = c * 0.25f;
-			}
-		for (int j = 0; j < hgt; ++j)
-			for (int i = 0; i < w; ++i) {
-				float c = tmp[j * w + i] * 2.0f;
-				if (j > 0) c += tmp[(j - 1) * w + i];
-				if (j + 1 < hgt) c += tmp[(j + 1) * w + i];
-				cell[j * w + i] = c * 0.25f;
-			}
+		tmp.resize(cell.size());  // (both passes write every cell)
+		shareRows(w, hgt, [&](int jFirst, int jLast) {
+			for (int j = jFirst; j < jLast; ++j)
+				for (int i = 0; i < w; ++i) {
+					float c = cell[j * w + i] * 2.0f;
+					if (i > 0) c += cell[j * w + i - 1];
+					if (i + 1 < w) c += cell[j * w + i + 1];
+					tmp[j * w + i] = c * 0.25f;
+				}
+		});
+		shareRows(w, hgt, [&](int jFirst, int jLast) {
+			for (int j = jFirst; j < jLast; ++j)
+				for (int i = 0; i < w; ++i) {
+					float c = tmp[j * w + i] * 2.0f;
+					if (j > 0) c += tmp[(j - 1) * w + i];
+					if (j + 1 < hgt) c += tmp[(j + 1) * w + i];
+					cell[j * w + i] = c * 0.25f;
+				}
+		});
 	}
 
 	// Smallest value of each cell's 3 x 3 neighbourhood (the grid's border is outside).
-	static void erode(const std::vector<float>& in, std::vector<float>& out, int w, int hgt) {
-		out.assign(in.size(), 0.0f);
-		for (int j = 1; j + 1 < hgt; ++j)
-			for (int i = 1; i + 1 < w; ++i) {
-				float m = in[j * w + i];
-				for (int dj = -1; dj <= 1; ++dj)
-					for (int di = -1; di <= 1; ++di) m = std::min(m, in[(j + dj) * w + i + di]);
-				out[j * w + i] = m;
+	void erode(const std::vector<float>& in, std::vector<float>& out, int w, int hgt) {
+		out.resize(in.size());
+		if (w < 3 || hgt < 3) {
+			std::fill(out.begin(), out.end(), 0.0f);
+			return;
+		}
+		std::fill_n(out.begin(), w, 0.0f);
+		std::fill_n(out.end() - w, w, 0.0f);
+		shareRows(w, hgt, [&](int jFirst, int jLast) {
+			for (int j = std::max(jFirst, 1); j < std::min(jLast, hgt - 1); ++j) {
+				out[j * w] = out[j * w + w - 1] = 0.0f;
+				for (int i = 1; i + 1 < w; ++i) {
+					float m = in[j * w + i];
+					for (int dj = -1; dj <= 1; ++dj)
+						for (int di = -1; di <= 1; ++di) m = std::min(m, in[(j + dj) * w + i + di]);
+					out[j * w + i] = m;
+				}
 			}
+		});
 	}
 
 	// ------------------------------------------------------------ the step
@@ -1329,9 +1726,10 @@ struct Sim::Impl {
 			const int count = std::clamp(static_cast<int>(radius * radius / 15.0f * std::min(settings.foam, 2.0f)), 3, 90);
 			for (int q = 0; q < count; ++q) {
 				const float a = rnd(0.0f, 6.2831853f), d = std::sqrt(rnd()), cx = std::cos(a), cy = std::sin(a);
-				const float out = radius * d * rnd(0.4f, 1.8f);
+				const float out = radius * (0.4f + d) * rnd(0.6f, 2.0f);
+				// (thrown outwards, and drifting on that way after)
 				shed(f.plane, f.x + cx * d * radius * 0.7f, f.y + cy * d * radius * 0.7f, cx * out, cy * out,
-				     amount * rnd(0.55f, 1.05f), rnd(3.5f, 6.0f), rnd(0.35f, 1.5f));
+				     amount * rnd(0.55f, 1.05f), rnd(3.5f, 6.0f), rnd(0.35f, 1.5f), out * 0.25f, kFoamWidest, cx, cy);
 			}
 		}
 		patches.clear();
@@ -1446,8 +1844,16 @@ struct Sim::Impl {
 			}
 	}
 
+	static double clockMs() {
+		LARGE_INTEGER f, c;
+		QueryPerformanceFrequency(&f);
+		QueryPerformanceCounter(&c);
+		return c.QuadPart * 1000.0 / f.QuadPart;
+	}
+
 	void step(double t) {
 		const float dt = static_cast<float>(kStep);
+		const double c0 = clockMs();
 		++stamp;
 		for (int tile : active) {
 			Slot& S = *slots[tiles[tile].slot];
@@ -1466,6 +1872,26 @@ struct Sim::Impl {
 		joinHulls();
 		applyImpulses();
 		applyPatches();
+		// which tiles' push moved, and which sleeping ones it wakes
+		for (int tile : active) {
+			Slot& S = *slots[tiles[tile].slot];
+			S.headMoved = false;
+			if (!S.hasHead && !S.hadHead) continue;
+			float diff = 0;
+			for (int k = 0; k < kN * kN; ++k) diff = std::max(diff, std::max(std::fabs(S.head[k] - S.headPrev[k]), std::fabs(S.dip[k] - S.dipPrev[k])));
+			S.headMoved = diff > (S.sleep ? kSleepDrift : kSleepStep);
+			if (!S.sleep || S.headMoved) {
+				std::memcpy(S.headPrev, S.head, sizeof S.head);
+				std::memcpy(S.dipPrev, S.dip, sizeof S.dip);
+			}
+			if (S.sleep && S.headMoved) {
+				S.sleep = false;
+				S.still = 0;
+			}
+			S.hadHead = S.hasHead;
+		}
+		const double c1 = clockMs();
+		stats.bodyMs += c1 - c0;
 
 		// iWave, d2h/dt2 + a dh/dt = -(g K + kSpring) (h + head), with the damping on the
 		// velocity only: h' = h + (h - h_prev - dt^2 (g K + kSpring) (h + head)) / (1 + a dt),
@@ -1483,6 +1909,7 @@ struct Sim::Impl {
 			Scratch& w = scratch[worker];
 			for (int i = first; i < last; ++i) {
 				const Tile& T = tiles[active[i]];
+				if (slots[T.slot]->sleep) continue;
 				gather(T, w);
 				Slot& S = *slots[T.slot];
 				convolve(w, S.vd);
@@ -1499,6 +1926,7 @@ struct Sim::Impl {
 		for (int ai = first; ai < last; ++ai) {
 			const Tile& T = tiles[active[ai]];
 			Slot& S = *slots[T.slot];
+			if (S.sleep) continue;
 			float amp = 0, shown = 0, rate = 0;
 			float edge[9] = {};
 			for (int y = 0; y < kN; ++y) {
@@ -1530,6 +1958,9 @@ struct Sim::Impl {
 			S.amp = shown;
 			std::copy(std::begin(edge), std::end(edge), S.edge);
 			S.quiet = (amp < kQuietAmp && rate < kQuietRate && S.foamTop < kFoamMin && !S.hasHead) ? S.quiet + 1 : 0;
+			S.stir = rate;
+			S.still = (settings.sleepTiles && S.hasHead && !S.headMoved && rate < kSleepRate && S.foamTop < kFoamMin) ? S.still + 1 : 0;
+			if (S.still > kSleepSteps) S.sleep = true;
 		}
 		});
 		// what touches other tiles, in their order on one thread
@@ -1539,12 +1970,21 @@ struct Sim::Impl {
 			const int tile = active[ai];
 			const Tile& T = tiles[tile];
 			const Slot& S = *slots[T.slot];
-			for (int y = 0; y < kN; ++y)
+			for (int y = 0; y < kN && !S.sleep; ++y)
 				if (S.caps[y])
 					for (int x = 0; x < kN; ++x)
 						if (S.caps[y] >> x & 1) whitecaps.push_back({ tile, y * kN + x });
-			for (int n = 0; n < 9; ++n)
-				if (n != 4 && S.edge[n] > kSpread && T.nb[n] >= 0 && tiles[T.nb[n]].slot < 0) wake.push_back(T.nb[n]);
+			if (!S.sleep)
+				for (int n = 0; n < 9; ++n) {
+					if (n == 4 || S.edge[n] <= kSpread || T.nb[n] < 0) continue;
+					if (tiles[T.nb[n]].slot < 0) {
+						wake.push_back(T.nb[n]);
+					} else if (S.stir >= kSleepRate) {
+						Slot& N = *slots[tiles[T.nb[n]].slot];  // (waves still moving at the side of a sleeping tile)
+						N.sleep = false;
+						N.still = 0;
+					}
+				}
 			if (S.quiet > kQuietSteps) {
 				release(tile);
 				continue;
@@ -1558,10 +1998,13 @@ struct Sim::Impl {
 			shed(T.plane, x + rnd(-2.0f, 2.0f), y + rnd(-2.0f, 2.0f), rnd(-8.0f, 8.0f), rnd(-8.0f, 8.0f), rnd(0.45f, 0.85f),
 			     rnd(3.5f, 5.5f), rnd(0.3f, 1.1f));
 		}
+		const double c2t = clockMs();
+		stats.waveMs += c2t - c1;
 		if (++foamWait >= kFoamEvery) {
 			floatFoam(dt * foamWait);
 			foamWait = 0;
 		}
+		stats.foamMs += clockMs() - c2t;
 	}
 };
 
@@ -1638,6 +2081,7 @@ void Sim::clear() {
 void Sim::advance(double now) {
 	Impl& I = *p_;
 	I.stats.steps = 0;
+	I.stats.bodyMs = I.stats.waveMs = I.stats.foamMs = 0;
 	if (I.tiles.empty()) return;
 	LARGE_INTEGER f, t0, t1;
 	QueryPerformanceFrequency(&f);
@@ -1655,6 +2099,8 @@ void Sim::advance(double now) {
 	I.stats.steps = n;
 	I.stats.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
 	I.stats.tiles = static_cast<int>(I.active.size());
+	I.stats.sleeping = 0;
+	for (int tile : I.active) I.stats.sleeping += I.slots[I.tiles[tile].slot]->sleep ? 1 : 0;
 	int b = 0;
 	for (const auto& kv : I.bodies) b += kv.second.present ? 1 : 0;
 	I.stats.bodies = b;
@@ -1669,7 +2115,7 @@ float Sim::amplitude(int tile) const {
 
 float Sim::foam(int tile) const {
 	const Impl::Slot* S = simulated(tile) ? p_->slotOf(tile) : nullptr;
-	return S ? S->foamTop : 0.0f;
+	return S ? std::min(S->foamTop, 1.0f) : 0.0f;
 }
 
 void Sim::simulatedTiles(std::vector<int>& out) const { out = p_->active; }

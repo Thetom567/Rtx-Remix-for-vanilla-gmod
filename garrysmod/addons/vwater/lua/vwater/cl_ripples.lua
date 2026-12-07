@@ -20,7 +20,8 @@ local QUALITY = {
 	[2] = { n = 16, budget = 50000 },
 	[3] = { n = 16, budget = 100000 },
 }
-local NEAR, FAR = 900, 2200  -- full detail within NEAR, half up to FAR, flat beyond
+local NEAR = 900  -- full detail within NEAR, half beyond
+local NO_BUDGET = 2000000  -- vertices: the most the module takes
 local DAMPING = 0.35         -- 1/s: the simulation's damping (wavesim.h), over vwater_interaction_reach
 local DROPS_PER_FRAME = 40   -- splash drops coming down that make rings, per frame at most
 
@@ -38,6 +39,9 @@ function R.Configure(s)
 	R.enabled = s.interaction
 	R.strength = s.interactionStrength
 	R.quality = QUALITY[s.quality] or QUALITY[2]
+	-- drawn as far as asked (0: all that is in view), as much as the budget lets (or all of it)
+	R.far = s.drawRadius or 0
+	R.budget = s.noBudget and NO_BUDGET or R.quality.budget
 	R.bullets = s.bullets
 	R.explosions = s.explosions
 	R.rate = rateCvar:GetFloat()
@@ -45,7 +49,7 @@ function R.Configure(s)
 	-- reach: waves lose their energy over 1 / damping seconds, so they travel that much
 	-- further before they die out
 	VWaterNative.SetWaves({ strength = s.interactionStrength, damping = DAMPING / s.reach,
-		foam = s.foam, foamLife = s.foamLife, threads = s.threads, maxBody = s.maxProp })
+		foam = s.foam, foamLife = s.foamLife, threads = s.threads, maxBody = s.maxProp, maxTiles = s.maxTiles })
 	if not R.enabled then R.Clear() end
 end
 
@@ -95,7 +99,7 @@ function R.Update()
 	end
 	local eye, fwd, q = EyePos(), EyeVector(), R.quality
 	local verts, tiles, ms = VWaterNative.Update(CurTime(), eye.x, eye.y, eye.z, fwd.x, fwd.y, fwd.z, viewCone(),
-		q.n, q.budget, NEAR, FAR)
+		q.n, R.budget or q.budget, NEAR, R.far or 0)
 	R.stats.verts, R.stats.tiles, R.stats.ms = verts, tiles, ms
 end
 

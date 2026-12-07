@@ -260,8 +260,13 @@ void large() {
 
 // A ship 3000 units long, sailing, turning, resting: the waves with its footprint kept
 // between steps against the waves with it made anew each step.
+workpool::Pool* g_pool = nullptr;  // (the threads the big ship is made on, if any)
+bool g_replay = true;  // (whether a ship that hardly moves puts the same push down again)
+
 std::vector<float> ship(bool keep, float speed, float turn, float heave) {
 	wave::Sim s;
+	s.settings.replayBodies = g_replay;
+	s.settings.pool = g_pool;
 	s.settings.maxBodyCells = 0;
 	s.settings.keepRasters = keep;
 	std::vector<wave::TileDesc> tiles;
@@ -315,6 +320,94 @@ void kept() {
 		char what[120];
 		std::snprintf(what, sizeof what, "a big ship's kept footprint gives the same waves: %s", c.name);
 		check(same && top > 5 && rms < 0.02 * top, what, float(rms / std::max(top, 1.0)));
+	}
+}
+
+// A big ship that hardly moves puts its push down again for a few steps: the waves it makes
+// are those of making it anew each step.
+void replayed() {
+	struct { const char* name; float speed, turn, heave; } cases[] = { { "resting", 0, 0, 0 }, { "bobbing", 0, 0, 1.5f }, { "creeping", 4, 0, 0.5f } };
+	for (auto& c : cases) {
+		g_replay = false;
+		std::vector<float> a = ship(true, c.speed, c.turn, c.heave);
+		g_replay = true;
+		std::vector<float> b = ship(true, c.speed, c.turn, c.heave);
+		bool same = a.size() == b.size();
+		double sq = 0, top = 0;
+		for (size_t i = 0; same && i < a.size(); ++i) {
+			sq += double(a[i] - b[i]) * (a[i] - b[i]);
+			top = std::max(top, double(std::fabs(a[i])));
+		}
+		const double rms = same ? std::sqrt(sq / a.size()) : 1e9;
+		char what[120];
+		std::snprintf(what, sizeof what, "a ship that hardly moves, put down again, gives the same waves: %s", c.name);
+		check(same && top > 5 && rms < 0.03 * top, what, float(rms / std::max(top, 1.0)));
+	}
+}
+
+// A ship at rest for a while lets the tiles under it sleep; a wave that then comes up to it, or
+// the ship moving off, is what the water makes with every tile stepped.
+bool g_sleep = true;
+int g_slept = 0;
+
+std::vector<float> rested(bool leaves) {
+	wave::Sim s;
+	s.settings.sleepTiles = g_sleep;
+	s.settings.maxBodyCells = 0;
+	std::vector<wave::TileDesc> tiles;
+	for (int y = 0; y < 14; ++y)
+		for (int x = 0; x < 20; ++x) {
+			wave::TileDesc d;
+			d.gx = x; d.gy = y; d.water.assign(256, 1);
+			tiles.push_back(d);
+		}
+	s.setSurface({ 0.0f }, tiles);
+	std::vector<float> hull;
+	{
+		std::vector<float> b = box(500, -150, 100);
+		for (size_t k = 0; k < b.size(); k += 3) hull.insert(hull.end(), { b[k], b[k + 1] / 4, b[k + 2] });
+	}
+	s.setShape(1, { hull });
+	double t = 1;
+	g_slept = 0;
+	for (int n = 0; n < 1500; ++n) {
+		t += 1.0 / 60;
+		wave::BodyInput b;
+		b.id = 1; b.shape = 1;
+		const float go = leaves && n > 1000 ? 120.0f * float(n - 1000) / 60 : 0.0f;
+		wave::Mat34 m = { { { 1, 0, 0, 300 + go }, { 0, 1, 0, 450 }, { 0, 0, 1, 0 } } };
+		b.parts = { m };
+		s.setBodies(t, { b });
+		if (n == 1000 && !leaves) s.addImpulse(0, 520, 450, 4, 10);  // a splash beside it
+		s.advance(t);
+		if (n == 990) g_slept = s.stats().sleeping;
+	}
+	std::vector<float> out;
+	for (int tt = 0; tt < 20 * 14; ++tt) {
+		if (!s.simulated(tt)) continue;
+		float h[289], sx[289], sy[289], f[289];
+		s.sampleNodes(tt, 16, h, sx, sy, f);
+		out.insert(out.end(), h, h + 289);
+	}
+	return out;
+}
+
+void slept() {
+	for (int leaves = 0; leaves < 2; ++leaves) {
+		g_sleep = false;
+		std::vector<float> a = rested(leaves);
+		g_sleep = true;
+		std::vector<float> b = rested(leaves);
+		bool same = a.size() == b.size();
+		double sq = 0, top = 0;
+		for (size_t i = 0; same && i < a.size(); ++i) {
+			sq += double(a[i] - b[i]) * (a[i] - b[i]);
+			top = std::max(top, double(std::fabs(a[i])));
+		}
+		const double rms = same ? std::sqrt(sq / a.size()) : 1e9;
+		char what[120];
+		std::snprintf(what, sizeof what, "a resting ship's tiles sleep (%d), and what wakes them: %s", g_slept, leaves ? "the ship leaving" : "a splash beside it");
+		check(g_slept > 0 && same && top > 5 && rms < 0.03 * top, what, float(rms / std::max(top, 1.0)));
 	}
 }
 
@@ -376,6 +469,30 @@ void threads() {
 		for (int v : seen) every &= v == 1;
 	}
 	check(every, "the threads do each thing exactly once", 1);
+}
+
+// A big ship made and pushed on several threads: the waves of one thread.
+void bigThreads() {
+	struct { const char* name; float speed, turn, heave; } cases[] = { { "sailing", 300, 0, 0 }, { "turning", 150, 0.02f, 0 }, { "resting", 0, 0, 0 }, { "bobbing", 100, 0, 1.5f } };
+	workpool::Pool p;
+	p.resize(4);
+	for (auto& c : cases) {
+		g_pool = nullptr;
+		std::vector<float> a = ship(true, c.speed, c.turn, c.heave);
+		g_pool = &p;
+		std::vector<float> b = ship(true, c.speed, c.turn, c.heave);
+		g_pool = nullptr;
+		bool same = a.size() == b.size();
+		double sq = 0, top = 0;
+		for (size_t i = 0; same && i < a.size(); ++i) {
+			sq += double(a[i] - b[i]) * (a[i] - b[i]);
+			top = std::max(top, double(std::fabs(a[i])));
+		}
+		const double rms = same ? std::sqrt(sq / a.size()) : 1e9;
+		char what[120];
+		std::snprintf(what, sizeof what, "a big ship made on 4 threads gives the same waves: %s", c.name);
+		check(same && top > 5 && rms < 0.005 * top, what, float(rms / std::max(top, 1.0)));
+	}
 }
 
 }  // namespace
@@ -507,6 +624,9 @@ int main() {
 	rate();
 	large();
 	kept();
+	replayed();
+	slept();
+	bigThreads();
 	threads();
 	std::printf(fails ? "FAILED (%d)\n" : "PASSED\n", fails);
 	return fails;
