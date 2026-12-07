@@ -1,2 +1,9 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Shell scripts must keep LF line endings or they fail under sh
+*.sh text eol=lf
+
+# Binaries: never normalize or diff as text
+*.dll binary
+*.exe binary
