@@ -9,7 +9,7 @@ by CPU-built water meshes drawn through Direct3D 9.
 
 ## Download
 
-The Vanilla Water addon is on the Steam Workshop. This repository holds the **native module**
+The Vanilla Water addon is on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3846829971). This repository holds the **native module**
 it needs:
 
 **[⬇ Download the module (garrysmod.zip)](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/download/water/garrysmod.zip)**
@@ -34,7 +34,7 @@ It contains `gmcl_vwater_win64.dll`. See [Installation](#installation).
 
 ## Installation
 
-1. Subscribe to the Vanilla Water addon on the Steam Workshop.
+1. Subscribe to the [Vanilla Water addon on the Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3846829971).
 2. Download `garrysmod.zip` from the [release](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/tag/water)
    and extract it into your Garry's Mod folder, merging it with the existing `garrysmod` folder.
    You should end up with `garrysmod/lua/bin/gmcl_vwater_win64.dll`.
