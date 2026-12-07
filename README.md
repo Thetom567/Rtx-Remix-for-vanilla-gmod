@@ -7,6 +7,13 @@ native module and a Lua addon.
 This is a port of *RTX Water* by Xenthio and SheepyLord, with the RTX Remix backend replaced
 by CPU-built water meshes drawn through Direct3D 9.
 
+## Download
+
+**[⬇ Download the module (garrysmod.zip)](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/download/water/garrysmod.zip)**
+from the [Module v1.0.0 release](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/tag/water).
+It contains the native module, `gmcl_vwater_win64.dll`. The Lua addon is in this repository,
+under `garrysmod/addons/vwater`. See [Installation](#installation) for how to put them together.
+
 ## Features
 
 - Water types and wave presets, with an "Auto" mode that follows each map's own water
