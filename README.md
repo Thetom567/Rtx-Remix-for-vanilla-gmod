@@ -9,10 +9,12 @@ by CPU-built water meshes drawn through Direct3D 9.
 
 ## Download
 
+The Vanilla Water addon is on the Steam Workshop. This repository holds the **native module**
+it needs:
+
 **[⬇ Download the module (garrysmod.zip)](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/download/water/garrysmod.zip)**
 from the [Module v1.0.0 release](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/tag/water).
-It contains the native module, `gmcl_vwater_win64.dll`. The Lua addon is in this repository,
-under `garrysmod/addons/vwater`. See [Installation](#installation) for how to put them together.
+It contains `gmcl_vwater_win64.dll`. See [Installation](#installation).
 
 ## Features
 
@@ -32,11 +34,14 @@ under `garrysmod/addons/vwater`. See [Installation](#installation) for how to pu
 
 ## Installation
 
-1. Copy the `garrysmod` folder from this repository into your Garry's Mod install folder,
-   merging it with the existing one. You should end up with:
-   - `garrysmod/addons/vwater/`
-   - `garrysmod/lua/bin/gmcl_vwater_win64.dll`
-2. Start the game and load a map. The addon starts about a second after the map has loaded.
+1. Subscribe to the Vanilla Water addon on the Steam Workshop.
+2. Download `garrysmod.zip` from the [release](https://github.com/Thetom567/Rtx-Remix-for-vanilla-gmod/releases/tag/water)
+   and extract it into your Garry's Mod folder, merging it with the existing `garrysmod` folder.
+   You should end up with `garrysmod/lua/bin/gmcl_vwater_win64.dll`.
+3. Start the game and load a map. The addon starts about a second after the map has loaded.
+
+Updating: download the module again when a new release is out, and replace the DLL. The addon
+refuses to run with a module older than it needs.
 
 ## Settings
 
@@ -57,7 +62,7 @@ The console command `vwater_status` reports performance.
 
 | Path | Contents |
 | --- | --- |
-| `garrysmod/addons/vwater/` | The Lua addon: client rendering and settings (`cl_*.lua`), server-side bullets, explosions and floating (`sv_*.lua`) |
+| `garrysmod/addons/vwater/` | The Lua addon, as published on the Workshop: client rendering and settings (`cl_*.lua`), server-side bullets, explosions and floating (`sv_*.lua`) |
 | `garrysmod/lua/bin/` | The prebuilt module, `gmcl_vwater_win64.dll` |
 | `vwater_source/` | C++ source of the module: wave simulation, water meshes and the Direct3D 9 renderer |
 | `vwater_source/test/` | Test harnesses for the module, run under Wine |
