@@ -411,6 +411,77 @@ void slept() {
 	}
 }
 
+// A rectangle in plan (centre cx, cy; sizes sx, sy), from z0 to z1.
+std::vector<float> slab(float cx, float cy, float sx, float sy, float z0, float z1) {
+	std::vector<float> v = box(1, z0, z1);
+	for (size_t k = 0; k < v.size(); k += 3) {
+		v[k] = v[k] * sx + cx;
+		v[k + 1] = v[k + 1] * sy + cy;
+	}
+	return v;
+}
+
+// The drawn height inside a ring of walls (centre 384, 384; the inside is 196 across) that has
+// floated in the pool a while, at the middle of the tile (5, 5): what the floor under it is, and
+// whether the ring has a door.
+enum Floor { kNone, kWhole, kBigHole, kSeam, kDeep };
+
+float insideRing(bool seal, bool door, Floor floor) {
+	wave::Sim s;
+	s.settings.sealWalls = seal;
+	pool(s);
+	const float bottom = floor == kDeep ? -390.0f : -30.0f;
+	std::vector<std::vector<float>> parts = { slab(384, 280, 200, 12, bottom, 20), slab(384, 488, 200, 12, bottom, 20), slab(280, 384, 12, 200, bottom, 20) };
+	if (door) {
+		parts.push_back(slab(488, 330, 12, 90, bottom, 20));
+		parts.push_back(slab(488, 440, 12, 90, bottom, 20));
+	} else {
+		parts.push_back(slab(488, 384, 12, 200, bottom, 20));
+	}
+	switch (floor) {
+	case kNone: break;
+	case kWhole: parts.push_back(slab(384, 384, 216, 216, -40, -30)); break;
+	case kDeep: parts.push_back(slab(384, 384, 216, 216, -400, -390)); break;
+	case kBigHole:  // (a hole of 100 x 100 in the middle of it)
+		parts.push_back(slab(305, 384, 58, 216, -40, -30));
+		parts.push_back(slab(463, 384, 58, 216, -40, -30));
+		parts.push_back(slab(384, 305, 100, 58, -40, -30));
+		parts.push_back(slab(384, 463, 100, 58, -40, -30));
+		break;
+	case kSeam:  // (two plates, 4 apart)
+		parts.push_back(slab(329, 384, 106, 216, -40, -30));
+		parts.push_back(slab(439, 384, 106, 216, -40, -30));
+		break;
+	}
+	s.setShape(1, parts);
+	double t = 1;
+	for (int n = 0; n < 300; ++n) {
+		t += 1.0 / 60;
+		wave::BodyInput b;
+		b.id = 1; b.shape = 1;
+		wave::Mat34 m = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
+		b.parts = { m };
+		s.setBodies(t, { b });
+		s.advance(t);
+	}
+	float h[289], sx[289], sy[289], f[289];
+	s.sampleNodes(5 * kSide + 5, 16, h, sx, sy, f);
+	return h[8 * 17 + 8];
+}
+
+void sealed() {
+	const float whole = insideRing(true, false, kWhole), seam = insideRing(true, false, kSeam), deep = insideRing(true, false, kDeep);
+	const float none = insideRing(true, false, kNone), hole = insideRing(true, false, kBigHole), door = insideRing(true, true, kWhole);
+	const float off = insideRing(false, false, kWhole);
+	check(whole < -4.0f, "water inside walls and a floor is pushed out", whole);
+	check(seam < -4.0f, "...a seam in the floor does not let it in", seam);
+	check(deep < -4.0f, "...nor does a floor far under the surface", deep);
+	check(std::fabs(none) < 3.0f, "walls with no floor under them let the water in", none);
+	check(std::fabs(hole) < 3.0f, "...so does a floor with a big hole in it", hole);
+	check(std::fabs(door) < 3.0f, "...and a gap in the walls", door);
+	check(std::fabs(off) < 3.0f, "...and with it off the walls leave the inside alone", off);
+}
+
 // Splashes, foam and moving boxes: everything the water holds afterwards.
 std::vector<float> busy(workpool::Pool* threads) {
 	wave::Sim s;
@@ -626,6 +697,7 @@ int main() {
 	kept();
 	replayed();
 	slept();
+	sealed();
 	bigThreads();
 	threads();
 	std::printf(fails ? "FAILED (%d)\n" : "PASSED\n", fails);

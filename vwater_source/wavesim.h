@@ -70,6 +70,7 @@ struct Settings {
 	float foamLife = 5.0f;              // about how long full foam takes to fade, s
 	bool sleepTiles = true;             // tiles at rest under a body that holds still are not stepped
 	bool replayBodies = true;           // a big body that hardly moves puts the same push down for a few steps, not made anew each
+	bool sealWalls = true;              // water inside walls that close round it (a hull with no floor, a ring of walls) is pressed down like a solid body's
 	bool keepRasters = true;            // big bodies keep their footprint's raster while they only move (false: made anew each step)
 	int maxBodyCells = 288;             // footprints wider than this many cells (4 units) are left out (0: no limit but kHardBodyCells)
 };

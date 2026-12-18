@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace render {
@@ -270,6 +271,27 @@ IDirect3DPixelShader9* g_underPs = nullptr;
 IDirect3DVertexDeclaration9* g_screenDecl = nullptr;
 bool g_failed = false;
 
+// Meshes that stay as they are from frame to frame (the flat blocks of water) are sent to the card
+// once and drawn from there: DrawIndexedPrimitiveUP copies all of a mesh every frame, which for a
+// big ocean is tens of megabytes. Found by Mesh::id; a mesh gets its buffers the second frame it
+// is drawn in (the waves' mesh is new every step, and never does). Managed buffers survive a
+// device reset; a device that does not offer them (Direct3D 9Ex) gets default-pool ones, and if
+// those are refused too it keeps drawing the old way.
+struct Buffers {
+	IDirect3DVertexBuffer9* vb = nullptr;
+	IDirect3DIndexBuffer9* ib = nullptr;
+	UINT verts = 0, tris = 0;
+	size_t bytes = 0;
+	uint64_t last = 0;  // the last frame its mesh was in the frame to draw
+};
+std::unordered_map<uint64_t, Buffers> g_buffers;
+std::unordered_map<uint64_t, uint64_t> g_firstSeen;  // mesh id -> frame
+uint64_t g_frameNo = 0;
+size_t g_bufferBytes = 0;
+D3DPOOL g_bufferPool = D3DPOOL_MANAGED;  // the pool that worked last
+constexpr size_t kBufferBytesMax = size_t(384) << 20;  // beyond this the rest is drawn the old way
+constexpr size_t kUploadPerFrame = size_t(8) << 20;    // a block that is new is made over a few frames
+
 // Counting the pixels the water shows: an occlusion query around a draw, read a frame or two
 // later without waiting. Each is let go as soon as it has answered.
 constexpr int kQueries = 4;      // on their way at once, at most
@@ -462,9 +484,21 @@ bool makeFoamMap(IDirect3DDevice9* dev) {
 	return true;
 }
 
+void releaseBuffers() {
+	for (auto& e : g_buffers) {
+		release(e.second.vb);
+		release(e.second.ib);
+	}
+	g_buffers.clear();
+	g_firstSeen.clear();
+	g_bufferBytes = 0;
+	g_bufferPool = D3DPOOL_MANAGED;
+}
+
 bool ensureResources(IDirect3DDevice9* dev) {
 	if (dev != g_dev) {
 		// (objects of an earlier device are let go with it)
+		releaseBuffers();
 		g_dev = dev;
 		g_vs = nullptr; g_ps = nullptr; g_decl = nullptr; g_normal = nullptr; g_foam = nullptr;
 		g_screenVs = nullptr; g_skyPs = nullptr; g_underPs = nullptr; g_screenDecl = nullptr;
@@ -778,9 +812,31 @@ void drawUnderwater(IDirect3DDevice9* dev, const DrawParams& p) {
 	release(g_captures[kScene]);
 }
 
+// Whether any of a mesh can be in the view: not if all eight corners of its box lie beyond one and
+// the same side of it (the test water::visible makes, judged wider than drawn, with the waves'
+// reach added). A mesh whose box was not worked out is always drawn.
+static bool inView(const water::Mesh& m, const DrawParams& p) {
+	if (m.hi[0] < m.lo[0]) return true;
+	constexpr float kMargin = 64.0f;  // water::kBoxMargin
+	const float tanH = std::tan(std::clamp(p.fov, 1.0f, 175.0f) * 0.5f * 3.14159265f / 180.0f) * 1.2f;
+	const float tanV = tanH / std::clamp(p.aspect, 0.1f, 20.0f);
+	unsigned beyond = 31;
+	for (int k = 0; k < 8 && beyond; ++k) {
+		const float d[3] = { ((k & 1) ? m.hi[0] : m.lo[0]) - p.eye[0], ((k & 2) ? m.hi[1] : m.lo[1]) - p.eye[1],
+		                     ((k & 4) ? m.hi[2] + kMargin : m.lo[2] - kMargin) - p.eye[2] };
+		const float f = d[0] * p.fwd[0] + d[1] * p.fwd[1] + d[2] * p.fwd[2];
+		const float r = d[0] * p.right[0] + d[1] * p.right[1] + d[2] * p.right[2];
+		const float u = d[0] * p.up[0] + d[1] * p.up[1] + d[2] * p.up[2];
+		beyond &= unsigned(f < 0) | unsigned(r > f * tanH) << 1 | unsigned(r < -f * tanH) << 2 |
+		          unsigned(u > f * tanV) << 3 | unsigned(u < -f * tanV) << 4;
+	}
+	return beyond == 0;
+}
+
 void draw(IDirect3DDevice9* dev, const water::Frame& frame, const DrawParams& p) {
 	if (!ensureResources(dev) || frame.meshes.empty()) {
 		releaseCaptures();
+		releaseBuffers();
 		return;
 	}
 	// Nothing may be sampled while it is the render target.
@@ -863,13 +919,101 @@ void draw(IDirect3DDevice9* dev, const water::Frame& frame, const DrawParams& p)
 	int draws = 0;
 	HRESULT failed = S_OK;
 	IDirect3DQuery9* count = beginCount(dev, p.query);
+	++g_frameNo;
+	size_t uploaded = 0;
 	for (const auto& mesh : frame.meshes) {
 		if (!mesh || mesh->idx.empty()) continue;
-		HRESULT hr = dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, static_cast<UINT>(mesh->v.size()),
-		                                         static_cast<UINT>(mesh->idx.size() / 3), mesh->idx.data(),
-		                                         D3DFMT_INDEX32, mesh->v.data(), sizeof(water::Vertex));
+		Buffers* kept = nullptr;
+		if (mesh->id) {
+			auto it = g_buffers.find(mesh->id);
+			if (it != g_buffers.end()) {
+				it->second.last = g_frameNo;
+				kept = &it->second;
+			}
+		}
+		if (!inView(*mesh, p)) continue;
+		if (!kept && mesh->id && g_bufferBytes < kBufferBytesMax && uploaded < kUploadPerFrame) {
+			auto seen = g_firstSeen.emplace(mesh->id, g_frameNo);
+			if (!seen.second) {  // drawn before: it is worth keeping
+				Buffers b;
+				b.verts = static_cast<UINT>(mesh->v.size());
+				b.tris = static_cast<UINT>(mesh->idx.size() / 3);
+				b.bytes = mesh->v.size() * sizeof(water::Vertex) + mesh->idx.size() * sizeof(uint32_t);
+				// managed first (it survives a reset by itself); a Direct3D 9Ex device has none, and then
+				// the default pool is used, as for the water's textures (createMap)
+				HRESULT hr = E_FAIL;
+				bool ok = false;
+				for (D3DPOOL pool : { g_bufferPool, D3DPOOL_DEFAULT }) {
+					release(b.vb);
+					release(b.ib);
+					void* at = nullptr;
+					hr = dev->CreateVertexBuffer(static_cast<UINT>(mesh->v.size() * sizeof(water::Vertex)), D3DUSAGE_WRITEONLY,
+					                             0, pool, &b.vb, nullptr);
+					if (SUCCEEDED(hr) && b.vb) hr = b.vb->Lock(0, 0, &at, 0);
+					if (SUCCEEDED(hr) && at) {
+						std::memcpy(at, mesh->v.data(), mesh->v.size() * sizeof(water::Vertex));
+						b.vb->Unlock();
+						hr = dev->CreateIndexBuffer(static_cast<UINT>(mesh->idx.size() * sizeof(uint32_t)), D3DUSAGE_WRITEONLY,
+						                            D3DFMT_INDEX32, pool, &b.ib, nullptr);
+						at = nullptr;
+						if (SUCCEEDED(hr) && b.ib) hr = b.ib->Lock(0, 0, &at, 0);
+						if (SUCCEEDED(hr) && at) {
+							std::memcpy(at, mesh->idx.data(), mesh->idx.size() * sizeof(uint32_t));
+							b.ib->Unlock();
+							ok = true;
+						}
+					}
+					if (ok) {
+						g_bufferPool = pool;
+						break;
+					}
+					if (pool == D3DPOOL_DEFAULT) break;
+				}
+				if (!ok) {
+					char text[64];
+					std::snprintf(text, sizeof text, "buffers refused (%08lx)", static_cast<unsigned long>(hr));
+					std::lock_guard lock(g_infoMutex);
+					g_info.bufferError = text;
+				}
+				if (ok) {
+					b.last = g_frameNo;
+					g_bufferBytes += b.bytes;
+					uploaded += b.bytes;
+					kept = &g_buffers.emplace(mesh->id, b).first->second;
+				} else {  // (this device does not keep them: the old way, and not tried again)
+					release(b.vb);
+					release(b.ib);
+					g_bufferBytes = kBufferBytesMax;
+				}
+			}
+		}
+		HRESULT hr;
+		if (kept) {
+			dev->SetStreamSource(0, kept->vb, 0, sizeof(water::Vertex));
+			dev->SetIndices(kept->ib);
+			hr = dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, kept->verts, 0, kept->tris);
+		} else {
+			hr = dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, static_cast<UINT>(mesh->v.size()),
+			                                 static_cast<UINT>(mesh->idx.size() / 3), mesh->idx.data(),
+			                                 D3DFMT_INDEX32, mesh->v.data(), sizeof(water::Vertex));
+		}
 		if (FAILED(hr)) failed = hr;
 		else ++draws;
+	}
+	// let go of what is no longer in the frame (a block that was remade), now and then
+	if (g_frameNo % 120 == 0) {
+		for (auto it = g_buffers.begin(); it != g_buffers.end();) {
+			if (it->second.last + 240 < g_frameNo) {
+				g_bufferBytes -= it->second.bytes;
+				release(it->second.vb);
+				release(it->second.ib);
+				it = g_buffers.erase(it);
+			} else {
+				++it;
+			}
+		}
+		for (auto it = g_firstSeen.begin(); it != g_firstSeen.end();)
+			it = it->second + 240 < g_frameNo ? g_firstSeen.erase(it) : std::next(it);
 	}
 	endCount(count, p.query, SUCCEEDED(failed) && draws > 0);
 
@@ -880,6 +1024,7 @@ void draw(IDirect3DDevice9* dev, const water::Frame& frame, const DrawParams& p)
 
 	std::lock_guard lock(g_infoMutex);
 	g_info.draws = draws;
+	g_info.buffers = static_cast<int>(g_buffers.size());
 	g_info.refraction = refraction;
 	g_info.reflection = reflection;
 	if (FAILED(failed)) g_info.error = "a draw call failed";

@@ -247,11 +247,39 @@ std::vector<char> readFile(const std::string& path) {
 	return v;
 }
 
+// The game running on another shaderapi (-shaderapi shaderapidx12): its DLL is loaded instead of
+// shaderapidx9.dll. The module says which one it is, and Init refuses and starts nothing.
+int otherShaderApi(const std::string& api) {
+	HMODULE ms = LoadLibraryA(".\\materialsystem.dll");
+	HMODULE sa = LoadLibraryA((".\\" + api + ".dll").c_str());
+	HMODULE mod = LoadLibraryA(".\\gmcl_vwater_win64.dll");
+	check(ms && sa && mod, "the DLLs load");
+	if (!(ms && sa && mod)) return 1;
+	auto open = reinterpret_cast<int (*)(lua_State*)>(reinterpret_cast<void*>(GetProcAddress(mod, "gmod13_open")));
+	auto close = reinterpret_cast<int (*)(lua_State*)>(reinterpret_cast<void*>(GetProcAddress(mod, "gmod13_close")));
+	check(open && close, "gmod13_open and gmod13_close are exported");
+	if (!(open && close)) return 1;
+	g_state.luabase = &g_lua;
+	const int before = threadCount();
+	open(&g_state);
+	Value lib = (*g_lua.globals.t)[keyOf(str("VWaterNative"))];
+	check(lib.type == Type::Table && (*lib.t)[keyOf(str("Version"))].n == 12, "the module is version 12");
+	check(call("ShaderApi")[0].s == api, ("ShaderApi says " + api).c_str());
+	auto init = call("Init");
+	check(init[0].n == 0 && !init[1].s.empty(), ("Init refuses: " + init[1].s).c_str());
+	Sleep(100);
+	check(threadCount() <= before, "...and starts no thread");
+	close(&g_state);
+	std::printf(g_fails ? "FAILED (%d)\n" : "PASSED\n", g_fails);
+	return g_fails;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	std::string out = argc > 1 ? argv[1] : ".";
+	if (argc > 2 && std::string(argv[2]) != "shaderapidx9") return otherShaderApi(argv[2]);
 	using namespace scn;
 	WNDCLASSA wc {}; wc.lpfnWndProc = DefWindowProcA; wc.lpszClassName = "m"; wc.hInstance = GetModuleHandleA(nullptr);
 	RegisterClassA(&wc);
@@ -283,6 +311,8 @@ int main(int argc, char** argv) {
 	g_state.luabase = &g_lua;
 	open(&g_state);
 	check(g_lua.stack.empty(), "opening leaves the stack empty");
+	check((*(*g_lua.globals.t)[keyOf(str("VWaterNative"))].t)[keyOf(str("Version"))].n == 12, "the module is version 12");
+	check(call("ShaderApi")[0].s == "shaderapidx9", "ShaderApi says shaderapidx9");
 	auto init = call("Init");
 	check(init[0].n == 1, ("Init " + init[1].s).c_str());
 
@@ -446,6 +476,33 @@ int main(int argc, char** argv) {
 	check(SUCCEEDED(d->Reset(&pp)), "the device resets");
 	d->BeginScene(); call("Draw", { params }); d->EndScene();
 	check(stat(stats(), "draws") > 0, "draws after the reset");
+	// calm water (no waves from bodies or foam) is kept on the card, and looks the same
+	call("ClearRipples");
+	for (int i = 0; i < 20; ++i, t += 1.0 / 60) { update(t); Sleep(4); }
+	Sleep(100);
+	d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+	d->BeginScene(); call("Draw", { params }); d->EndScene();
+	check(stat(stats(), "buffers") == 0, "...a block is kept only once it has been drawn twice");
+	save(d, out + "/module_calm_first.bmp");
+	d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+	d->BeginScene(); call("Draw", { params }); d->EndScene();
+	d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+	d->BeginScene(); call("Draw", { params }); d->EndScene();
+	check(stat(stats(), "buffers") > 0, "calm water is kept on the card");
+	save(d, out + "/module_calm_third.bmp");
+	auto c1 = readFile(out + "/module_calm_first.bmp"), c3 = readFile(out + "/module_calm_third.bmp");
+	check(!c1.empty() && c1 == c3, "...and drawn from there it looks the same");
+
+	// water behind the camera is not sent to the card
+	Value away = rec({
+		{ "eye", vec(c.eye[0], c.eye[1], c.eye[2]) }, { "fwd", vec(-c.fwd[0], -c.fwd[1], c.fwd[2]) },
+		{ "right", vec(-c.right[0], -c.right[1], c.right[2]) }, { "up", vec(c.up[0], c.up[1], c.up[2]) },
+		{ "fov", num(c.fov) }, { "aspect", num(c.aspect) },
+	});
+	d->BeginScene(); call("Draw", { away }); d->EndScene();
+	check(stat(stats(), "draws") == 0, "water behind the camera is left out");
+	d->BeginScene(); call("Draw", { params }); d->EndScene();
+	check(stat(stats(), "draws") > 0, "...and drawn when the camera turns back");
 
 	// the module counts the pixels of numbered draws: here something is in front of them all
 	check(call("HiddenSince")[0].n == 0, "nothing known as hidden at first");

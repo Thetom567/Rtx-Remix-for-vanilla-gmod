@@ -1285,6 +1285,8 @@ struct Sim::Impl {
 				} else {
 					subP.assign(static_cast<size_t>(sw) * shh, 0.0f);
 					subS.assign(subP.size(), 0.0f);
+					if (settings.sealWalls) marks.assign(static_cast<size_t>(w) * hgt, 0);
+					else marks.clear();
 					zlo.resize(subP.size());
 					zhi.resize(subP.size());
 					size_t vbase = 0;
@@ -1294,6 +1296,7 @@ struct Sim::Impl {
 						vbase += nv;
 					}
 				}
+				if (!kept && settings.sealWalls) sealWalls(subP, sw, shh);
 				// cells: the mean of their samples (partly covered edge cells press less)
 				cellP.resize(static_cast<size_t>(w) * hgt);  // (every cell is written below)
 				cellS.resize(cellP.size());
@@ -1551,6 +1554,111 @@ struct Sim::Impl {
 
 	Body::Replay* recording = nullptr;  // (what pushCells is writing down, if anything)
 
+	// Walls that close round some water keep it out, if there is a floor under it: a hull's
+	// inside, or a tank, is dry as a solid body's would be, and takes the push of the walls
+	// round it. Water comes in through any gap in the walls, and through a gap in the floor (a
+	// ring of walls with no floor under it keeps nothing out). Cell by cell: a wall is a cell
+	// with a pressed sample, a floor a cell with some of the body under the surface at any
+	// depth (rasterisePart sets those), and a gap in a floor counts when it is a good part of
+	// the area (seams are not).
+	static constexpr uint8_t kWall = 1, kFloor = 2, kOut = 4, kIn = 8, kDry = 16;
+	static constexpr int kGapPercent = 8;
+	std::vector<uint8_t> marks;
+	std::vector<int> seeds;
+
+	void sealWalls(std::vector<float>& P, int sw, int shh) {
+		const int W = sw / 2, H = shh / 2;
+		if (W < 4 || H < 4 || marks.size() != static_cast<size_t>(W) * H) return;
+		uint8_t* m = marks.data();
+		bool any = false;
+		for (int j = 0; j < H; ++j) {
+			const float* r0 = P.data() + static_cast<size_t>(2 * j) * sw;
+			const float* r1 = r0 + sw;
+			for (int i = 0; i < W; ++i)
+				if (r0[2 * i] > 0.0f || r0[2 * i + 1] > 0.0f || r1[2 * i] > 0.0f || r1[2 * i + 1] > 0.0f) {
+					m[j * W + i] |= kWall;
+					any = true;
+				}
+		}
+		if (!any) return;
+		// spans a row at a time
+		auto flood = [&](int x0, int y0, auto&& accept, uint8_t mark, auto&& onRun) {
+			seeds.clear();
+			seeds.push_back(x0);
+			seeds.push_back(y0);
+			while (!seeds.empty()) {
+				const int y = seeds.back();
+				seeds.pop_back();
+				const int x = seeds.back();
+				seeds.pop_back();
+				if (!accept(m[y * W + x])) continue;
+				int xl = x, xr = x;
+				while (xl > 0 && accept(m[y * W + xl - 1])) --xl;
+				while (xr + 1 < W && accept(m[y * W + xr + 1])) ++xr;
+				for (int i = xl; i <= xr; ++i) m[y * W + i] |= mark;
+				onRun(y, xl, xr);
+				for (int yy = y - 1; yy <= y + 1; yy += 2) {
+					if (yy < 0 || yy >= H) continue;
+					bool run = false;
+					for (int i = xl; i <= xr; ++i) {
+						if (accept(m[yy * W + i])) {
+							if (!run) {
+								seeds.push_back(i);
+								seeds.push_back(yy);
+							}
+							run = true;
+						} else {
+							run = false;
+						}
+					}
+				}
+			}
+		};
+		auto none = [](int, int, int) {};
+		auto freeOutside = [](uint8_t v) { return (v & (kWall | kOut)) == 0; };
+		for (int i = 0; i < W; ++i) {
+			flood(i, 0, freeOutside, kOut, none);
+			flood(i, H - 1, freeOutside, kOut, none);
+		}
+		for (int j = 1; j + 1 < H; ++j) {
+			flood(0, j, freeOutside, kOut, none);
+			flood(W - 1, j, freeOutside, kOut, none);
+		}
+		auto wallPress = [&](int q) {
+			const float* r0 = P.data() + static_cast<size_t>(2 * (q / W)) * sw + 2 * (q % W);
+			return std::max(std::max(r0[0], r0[1]), std::max(r0[sw], r0[sw + 1]));
+		};
+		auto freeInside = [](uint8_t v) { return (v & (kWall | kOut | kIn)) == 0; };
+		auto inside = [](uint8_t v) { return (v & kIn) != 0 && (v & kDry) == 0; };
+		for (int j = 1; j + 1 < H; ++j)
+			for (int i = 1; i + 1 < W; ++i) {
+				if (m[j * W + i] & (kWall | kOut | kIn | kDry)) continue;
+				// water behind walls: how big, how much of it has no floor, what the walls press with
+				long long n = 0, gaps = 0, touching = 0;
+				double sum = 0;
+				flood(i, j, freeInside, kIn, [&](int y, int xl, int xr) {
+					for (int x = xl; x <= xr; ++x) {
+						const int q = y * W + x;
+						++n;
+						if (!(m[q] & kFloor)) ++gaps;
+						const int around[4] = { q - 1, q + 1, q - W, q + W };
+						for (int a : around)
+							if (m[a] & kWall) {
+								sum += wallPress(a);
+								++touching;
+							}
+					}
+				});
+				if (touching == 0 || gaps * 100 > n * kGapPercent) continue;
+				const float press = static_cast<float>(sum / touching);
+				flood(i, j, inside, kDry, [&](int y, int xl, int xr) {
+					float* r0 = P.data() + static_cast<size_t>(2 * y) * sw;
+					float* r1 = r0 + sw;
+					for (int x = xl; x <= xr; ++x) r0[2 * x] = r0[2 * x + 1] = r1[2 * x] = r1[2 * x + 1] = press;
+				});
+			}
+	}
+
 	// Per sample: the vertical extent of one convex part, then its submerged head. Each
 	// triangle is filled a row at a time, from the run of samples its three edges leave of it,
 	// and only the part's own box is gone over: a large body costs what it covers.
@@ -1625,6 +1733,7 @@ struct Sim::Impl {
 			for (int i = iLo; i <= iHi; ++i) {
 				size_t k = static_cast<size_t>(j) * sw + i;
 				if (zhi[k] < zlo[k]) continue;
+				if (zlo[k] < zs && !marks.empty()) marks[static_cast<size_t>(j >> 1) * (sw >> 1) + (i >> 1)] |= kFloor;  // (the body is under here, however deep)
 				float s = std::min(zhi[k], zs) - std::max(zlo[k], lo);
 				if (s <= 0.0f) continue;
 				float hd = std::min(s, settings.headMax);

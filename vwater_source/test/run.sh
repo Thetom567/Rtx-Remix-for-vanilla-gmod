@@ -15,6 +15,7 @@ $cc -Wall test/float.cpp water.cpp "$out/wavesim.o" -o "$out/float.exe"
 $cc -Wall test/view.cpp water.cpp "$out/wavesim.o" -o "$out/view.exe"
 $cc -shared test/fake_materialsystem.cpp test/fake_materialsystem.s -o "$out/materialsystem.dll"
 $cc -shared test/fake_shaderapi.cpp -o "$out/shaderapidx9.dll"
+$cc -shared test/fake_shaderapi.cpp -o "$out/shaderapidx12.dll"   # (what -shaderapi shaderapidx12 loads instead)
 $cc -Wall -Wno-unused-function -Iinclude test/moduletest.cpp -o "$out/moduletest.exe" -ld3d9 -luser32
 cd "$out"
 Xvfb :77 -screen 0 1920x1080x24 >/dev/null 2>&1 &
@@ -22,11 +23,13 @@ x=$!
 trap 'kill $x 2>/dev/null' EXIT
 sleep 1
 status=0
-for t in foam depth float view harness moduletest; do
+for t in foam depth float view harness moduletest moduletest12; do
 	echo "== $t"
+	exe=$t; arg=
+	if [ "$t" = moduletest12 ]; then exe=moduletest; arg=shaderapidx12; fi   # the same program, on the DirectX 12 shaderapi
 	# a clean environment: inherited variables make Wine crash in some shells
 	env -i HOME="$HOME" PATH=/usr/bin:/bin DISPLAY=:77 WINEPREFIX="${WINEPREFIX:-$HOME/.wine}" WINEDEBUG="${WINEDEBUG:--all}" \
-		timeout 200 /usr/lib/wine/wine64 $t.exe . > $t.log 2>&1 || true
+		timeout 200 /usr/lib/wine/wine64 $exe.exe . $arg > $t.log 2>&1 || true
 	grep -v -e 'X connection' -e '^Killed' $t.log || true
 	# judged by its own verdict: Wine now and then kills a process whose Direct3D teardown is slow
 	grep -q '^PASSED' $t.log || status=1

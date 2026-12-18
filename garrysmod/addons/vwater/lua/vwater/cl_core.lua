@@ -31,8 +31,18 @@ function W.log(fmt, ...)
 end
 local log = W.log
 
+-- vwater_trace 1: every step of a start goes to data/vwater_trace.txt as it happens, so that
+-- after a freeze the last line says where it stopped.
+local traceCv = CreateClientConVar("vwater_trace", "0", false, false, "Write start-up steps to data/vwater_trace.txt (to find a freeze)", 0, 1)
+function W.trace(fmt, ...)
+	if not traceCv:GetBool() then return end
+	file.Append("vwater_trace.txt", string.format("%.3f ", SysTime()) .. string.format(fmt, ...) .. "\n")
+end
+local trace = W.trace
+
 -- Game-thread time, in seconds, averaged over recent frames and scans (vwater_status).
 W.perf = W.perf or { draw = 0, scan = 0 }
+W.perf.copy, W.perf.submit, W.perf.pre, W.perf.waves = W.perf.copy or 0, W.perf.submit or 0, W.perf.pre or 0, W.perf.waves or 0 -- of the draw: the screen copy, the water's draw calls
 
 ---------------------------------------------------------------- settings
 
@@ -328,10 +338,14 @@ function W.Refresh(force)
 	local s = W.Resolve()
 	local old = W.state
 	W.state = s
+	trace("refresh: materials")
 	local n = applyMaterials(s)
+	trace("refresh: module surface")
 	W.Native.Apply(force)
+	trace("refresh: ripples, splashes")
 	W.Ripples.Configure(s)
 	W.Splash.Configure(s)
+	trace("refresh: done")
 	if force or not old or old.type ~= s.type or old.waves ~= s.waves then
 		log("%s, %s waves on %d water materials", D.types[s.type].label, string.lower(D.waves[s.waves].label), n)
 	end
@@ -355,25 +369,37 @@ for _, c in pairs(W.cv) do
 	cvars.AddChangeCallback(c:GetName(), scheduleRefresh, "VWater")
 end
 
--- The DLL is older than the addon: said in the chat and on the screen, once, because the
--- water just stays off otherwise and the console is not somewhere anyone looks.
-function W.WarnOutdated()
-	if W.outdatedShown then return end
-	W.outdatedShown = true
-	local line1 = "Vanilla Water is OFF: its DLL is not up to date."
-	local line2 = "Close the game and replace garrysmod/lua/bin/gmcl_vwater_win64.dll with the new one."
+-- A problem that keeps the water off for good (until the player acts): said in the chat and
+-- on the screen, once each, because the water just stays off otherwise and the console is
+-- not somewhere anyone looks.
+local noticed = {}
+local function notice(id, line1, line2)
+	if noticed[id] then return end
+	noticed[id] = true
 	local shownUntil = RealTime() + 40
 	timer.Simple(4, function() -- the chat is not up when the map has only just loaded
 		chat.AddText(Color(255, 90, 90), "[Vanilla Water] ", Color(255, 255, 255), line1 .. " " .. line2)
 	end)
-	hook.Add("HUDPaint", "VWater_OutdatedNotice", function()
+	hook.Add("HUDPaint", "VWater_Notice_" .. id, function()
 		local left = shownUntil - RealTime()
-		if left <= 0 then hook.Remove("HUDPaint", "VWater_OutdatedNotice") return end
+		if left <= 0 then hook.Remove("HUDPaint", "VWater_Notice_" .. id) return end
 		local a = math.Clamp(left / 3, 0, 1) * 255 -- fades out at the end
 		local x = ScrW() / 2
 		draw.SimpleTextOutlined(line1, "DermaLarge", x, ScrH() * 0.12, Color(255, 90, 90, a), TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER, 2, Color(0, 0, 0, a))
 		draw.SimpleTextOutlined(line2, "DermaDefaultBold", x, ScrH() * 0.12 + 32, Color(255, 255, 255, a), TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER, 1, Color(0, 0, 0, a))
 	end)
+end
+
+-- The DLL is older than the addon.
+function W.WarnOutdated()
+	notice("outdated", "Vanilla Water is OFF: its DLL is not up to date.",
+		"Close the game and replace garrysmod/lua/bin/gmcl_vwater_win64.dll with the new one.")
+end
+
+-- The game runs on the DirectX 11 or 12 shaderapi (a launch option), which the water cannot draw on.
+function W.WarnShaderApi(api)
+	notice("shaderapi", "Vanilla Water is OFF: the game is running on " .. api .. ".",
+		"The water only draws on the default DirectX 9 renderer. Remove -shaderapi " .. api .. " from the launch options to use it.")
 end
 
 function W.Start()
@@ -383,11 +409,14 @@ function W.Start()
 		W.recovered = true
 	end
 	if not W.cv.enable:GetBool() then return end
+	trace("start: loading the module")
 	if not W.Native.Load() then
 		log("off: %s", W.Native.error)
 		if W.Native.outdated then W.WarnOutdated() end
+		if W.Native.wrongApi then W.WarnShaderApi(W.Native.wrongApi) end
 		return
 	end
+	trace("start: module loaded, finding the water")
 	local map = game.GetMap()
 	W.profile = hook.Run("VWater_MapProfile", map) or W.BuiltinProfiles[map]
 	local found = W.Surface.Discover()
@@ -397,9 +426,13 @@ function W.Start()
 	end
 	W.detectedType = W.DetectType(W.Surface.worldMaterials)
 	W.running = true
+	trace("start: %d faces, refreshing", found.faces)
 	W.Refresh(true)
+	trace("start: ripples")
 	W.Ripples.Start()
+	trace("start: render hooks")
 	W.Render.Start()
+	trace("start: running")
 	-- other addons and the game can change the materials back; keep our flags
 	timer.Create("VWater_Maintain", 5, 0, function()
 		if W.running and W.state then
@@ -462,6 +495,9 @@ concommand.Add("vwater_status", function()
 		W.perf.draw * 1000, W.perf.scan * 1000, st.tilesTotal, st.tiles, st.verts, st.ms, st.threads or 1, st.bodies)
 	log("update %.2f ms, of the simulation %.2f ms (bodies %.2f, waves %.2f, foam %.2f) in %d steps; %d tiles simulated",
 		st.ms, st.simMs or 0, st.bodyMs or 0, st.waveMs or 0, st.foamMs or 0, st.simSteps or 0, st.simTiles or 0)
+	log("of the drawing: wave update %.3f ms, view set-up %.3f ms, screen copy %.3f ms, water draw calls %.3f ms; %d draw calls, %d meshes kept on the card%s",
+		W.perf.waves * 1000, W.perf.pre * 1000, W.perf.copy * 1000, W.perf.submit * 1000, st.draws, st.buffers or 0,
+		(st.bufferError or "") ~= "" and (" (" .. st.bufferError .. ")") or "")
 	log("depth known for %d of %d tiles", W.Depth.done or 0, W.Depth.total or 0)
 	log("floating things: %s", not s.floating and "not pushed (off)"
 		or (not W.Float.Listens() and "not pushed (you are not hosting, or the server lacks the addon)")
@@ -479,7 +515,7 @@ hook.Add("HUDPaint", "VWater_Stats", function()
 		string.format("Vanilla Water: %.1f ms an update (%d vertices, %d wave tiles drawn)", st.ms, st.verts, st.tiles),
 		string.format("simulation %.1f ms in %d steps: bodies %.1f, waves %.1f, foam %.1f   (%d tiles, %d asleep, %d bodies, %d threads)",
 			st.simMs or 0, st.simSteps or 0, st.bodyMs or 0, st.waveMs or 0, st.foamMs or 0, st.simTiles or 0, st.simSleeping or 0, st.bodies or 0, st.threads or 1),
-		string.format("mesh and the rest %.1f ms; game thread %.2f ms a frame drawing", math.max(0, st.ms - (st.simMs or 0)), W.perf.draw * 1000),
+		string.format("mesh and the rest %.1f ms; game thread %.2f ms a frame drawing (waves %.2f, set-up %.2f, screen copy %.2f, draw calls %.2f; %d calls)", math.max(0, st.ms - (st.simMs or 0)), W.perf.draw * 1000, W.perf.waves * 1000, W.perf.pre * 1000, W.perf.copy * 1000, W.perf.submit * 1000, st.draws),
 	}
 	for i, l in ipairs(lines) do
 		draw.SimpleText(l, "DermaDefault", 11, 41 + i * 15, Color(0, 0, 0, 200))

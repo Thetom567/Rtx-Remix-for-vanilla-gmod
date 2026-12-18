@@ -66,6 +66,8 @@ void forgetSeen();
 
 struct Info {
 	int draws = 0;
+	int buffers = 0;       // meshes kept on the card
+	std::string bufferError;  // why they could not be
 	bool refraction = false, reflection = false;  // used by the last draw
 	std::string error;
 };

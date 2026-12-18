@@ -395,6 +395,8 @@ std::shared_ptr<const Mesh> flatBlockMesh(const Block& b, bool skipActive) {
 		}
 	}
 	if (m->idx.empty()) return nullptr;
+	m->fit();
+	if (!skipActive) m->keep();  // (the whole block: it changes only when the surface does)
 	return m;
 }
 
@@ -578,8 +580,12 @@ void buildRipples() {
 		emitTile(*mesh, t, n, g_nodes);
 	}
 	g_stats.verts = static_cast<int>(mesh->v.size());
-	if (mesh->idx.empty()) g_rippleMesh = nullptr;
-	else g_rippleMesh = std::move(mesh);
+	if (mesh->idx.empty()) {
+		g_rippleMesh = nullptr;
+	} else {
+		mesh->fit();
+		g_rippleMesh = std::move(mesh);
+	}
 }
 
 void clearRipplesLocked() {

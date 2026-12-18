@@ -5,6 +5,7 @@
 
 #include "wavesim.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -31,6 +32,22 @@ struct Vertex {
 struct Mesh {
 	std::vector<Vertex> v;
 	std::vector<uint32_t> idx;
+	// the box around the vertices, for leaving out what is not in view (hi < lo: not worked out)
+	float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+	// a number no other mesh has (0: none), for a mesh that stays as it is for a long time, so
+	// that the renderer can keep its copy on the card for as long as it is drawn
+	uint64_t id = 0;
+	void keep() {
+		static std::atomic<uint64_t> last { 0 };
+		id = ++last;
+	}
+	void fit() {
+		for (const Vertex& p : v) {
+			lo[0] = p.x < lo[0] ? p.x : lo[0]; hi[0] = p.x > hi[0] ? p.x : hi[0];
+			lo[1] = p.y < lo[1] ? p.y : lo[1]; hi[1] = p.y > hi[1] ? p.y : hi[1];
+			lo[2] = p.z < lo[2] ? p.z : lo[2]; hi[2] = p.z > hi[2] ? p.z : hi[2];
+		}
+	}
 };
 
 // Everything to draw: the flat blocks and the rippling tiles, consistent with each other.

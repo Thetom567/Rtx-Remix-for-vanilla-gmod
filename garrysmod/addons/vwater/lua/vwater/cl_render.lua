@@ -316,6 +316,7 @@ end
 ---------------------------------------------------------------- the draw hook
 
 local function drawWater()
+	local tStart = SysTime()
 	local s = W.state
 	local eye, ang = EyePos(), EyeAngles()
 	local fwd = ang:Forward()
@@ -345,27 +346,41 @@ local function drawWater()
 	-- the engine draws no sky for an eye under water; put it in before the water bends it
 	if P.underwater and s.underSky then VWaterNative.DrawSky(P) end
 
+	local t0 = SysTime()
+	W.perf.pre = W.perf.pre * 0.98 + (t0 - tStart) * 0.02
 	local refract = refractionTarget(ScrW(), ScrH())
 	render.CopyRenderTargetToTexture(refract)
 	render.PushRenderTarget(refract)
 	VWaterNative.CaptureRefraction()
 	render.PopRenderTarget()
+	local t1 = SysTime()
 
 	P.query = countNumber(s, eye)
 	if not VWaterNative.Draw(P) then W.Native.Fail() end
+	W.perf.copy = W.perf.copy * 0.98 + (t1 - t0) * 0.02
+	W.perf.submit = W.perf.submit * 0.98 + (SysTime() - t1) * 0.02
 end
 
 local function onDraw(depth, skybox, skybox3d)
 	if mirroring or depth or skybox or skybox3d or not (W.state and W.Native.ok) then return end
 	local t0 = SysTime()
+	-- the first frames are traced (vwater_trace)
+	V.traced = (V.traced or 0) + 1
+	local tr = V.traced <= 5
 	-- the waves first: the view's update asks for the surface the module is about to draw
+	if tr then W.trace("frame %d: waves", V.traced) end
 	W.Ripples.Update()
+	W.perf.waves = W.perf.waves * 0.98 + (SysTime() - t0) * 0.02
+	if tr then W.trace("frame %d: water", V.traced) end
 	drawWater()
+	if tr then W.trace("frame %d: splashes", V.traced) end
 	W.Splash.Draw()
+	if tr then W.trace("frame %d: done", V.traced) end
 	W.perf.draw = W.perf.draw * 0.98 + (SysTime() - t0) * 0.02
 end
 
 function V.Start()
+	V.traced = 0
 	hook.Add("RenderScene", "VWater_Mirror", function(origin, angles, fov)
 		if mirroring then return end
 		V.under = false

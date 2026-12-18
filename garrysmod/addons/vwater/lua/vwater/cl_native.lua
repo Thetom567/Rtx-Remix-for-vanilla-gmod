@@ -21,12 +21,22 @@ function N.Load()
 		N.error = "the module did not load: " .. tostring(err)
 		return false
 	end
-	if (VWaterNative.Version or 0) < 10 then
+	if (VWaterNative.Version or 0) < 12 then
 		N.error = "garrysmod/lua/bin/gmcl_vwater_win64.dll is out of date: close the game and replace it"
 		N.outdated = true
 		return false
 	end
+	-- the water is drawn with the Direct3D 9 device inside shaderapidx9.dll: the DirectX 11
+	-- and 12 shaderapis (-shaderapi shaderapidx12) have none, and cannot change within a session
+	local api = VWaterNative.ShaderApi() or ""
+	if api ~= "" and api ~= "shaderapidx9" then
+		N.error = "the game is running on " .. api .. ", but the water only draws on the default DirectX 9 renderer"
+		N.wrongApi, N.dead = api, true
+		return false
+	end
+	W.trace("module: Init")
 	local inited, why = VWaterNative.Init()
+	W.trace("module: Init returned %s", tostring(inited))
 	if not inited then
 		N.error = why
 		return false
@@ -47,9 +57,12 @@ end
 
 function N.Apply(surfaceChanged)
 	if surfaceChanged or not N.surfaceSet then
+		W.trace("module: SetSurface")
 		N.tiles = VWaterNative.SetSurface(N.SurfaceTable())
 		N.surfaceSet = true
+		W.trace("module: depth survey")
 		W.Depth.Start()
+		W.trace("module: surface set, %s tiles", tostring(N.tiles))
 	end
 end
 

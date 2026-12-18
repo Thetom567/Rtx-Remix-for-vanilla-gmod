@@ -31,6 +31,8 @@ It contains `gmcl_vwater_win64.dll`. See [Installation](#installation).
 
 - Windows
 - Garry's Mod on the **x86-64 branch** (the module is `gmcl_vwater_win64.dll`)
+- The default **DirectX 9** renderer. The water does not draw with `-shaderapi shaderapidx11` or
+  `shaderapidx12` in the launch options, and the addon says so on screen
 
 ## Installation
 
@@ -57,6 +59,10 @@ water's time goes.
 The settings are console variables starting with `vwater_` (for example `vwater_enable`,
 `vwater_type` and `vwater_waves`), so they can also be set from the console or a config file.
 The console command `vwater_status` reports performance.
+
+If the game freezes while the water starts, set `vwater_trace 1` and start a map again. Each
+start-up step is then written to `garrysmod/data/vwater_trace.txt`, and the last line shows where it
+stopped.
 
 ## Repository layout
 

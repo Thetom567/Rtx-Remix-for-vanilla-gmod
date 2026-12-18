@@ -19,6 +19,7 @@
 #endif
 #define INITGUID
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <GarrysMod/Lua/Interface.h>
 
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -194,6 +196,39 @@ bool initMaterials() {
 	return true;
 }
 
+// The shaderapi the game runs on, by module name without ".dll": "shaderapidx9" (the default,
+// and the only one this module can draw on), or what -shaderapi named ("shaderapidx12"...).
+// Empty if none is found. The game loads one; if the DirectX 9 one is there it is the answer.
+std::string loadedShaderApi() {
+	if (GetModuleHandleW(L"shaderapidx9.dll")) return "shaderapidx9";
+	std::string found;
+	for (int attempt = 0; attempt < 4 && found.empty(); ++attempt) {
+		// the snapshot fails with ERROR_BAD_LENGTH when a module is being loaded as it is taken
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+		if (snap == INVALID_HANDLE_VALUE) {
+			if (GetLastError() != ERROR_BAD_LENGTH) break;
+			continue;
+		}
+		MODULEENTRY32W e {};
+		e.dwSize = sizeof e;
+		for (BOOL more = Module32FirstW(snap, &e); more && found.empty(); more = Module32NextW(snap, &e)) {
+			std::wstring name = e.szModule;
+			if (name.size() < 13 || _wcsnicmp(name.c_str(), L"shaderapi", 9) != 0 ||
+			    _wcsicmp(name.c_str() + name.size() - 4, L".dll") != 0)
+				continue;
+			// it is shown to the player: plain characters only
+			for (size_t i = 0; i < name.size() - 4 && found.size() < 40; ++i) {
+				wchar_t c = name[i];
+				if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+				if ((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'_' || c == L'-' || c == L'.')
+					found += static_cast<char>(c);
+			}
+		}
+		CloseHandle(snap);
+	}
+	return found;
+}
+
 // Runs fn on the thread that drives D3D9: queued behind the frame being built, or here
 // when the material system is not threaded (Lua is then the render thread). Called while
 // the frame is being drawn, when the queue takes calls. False if the queue cannot be used.
@@ -330,6 +365,14 @@ bool usablePolygon(const std::vector<float>& poly) {
 }
 
 // ---------------------------------------------------------------- Lua functions
+
+// ShaderApi(): the shaderapi the game runs on, "shaderapidx9" for the default one (see
+// loadedShaderApi). The addon asks before Init and stays off on any other: the water is
+// drawn with the Direct3D 9 device inside shaderapidx9.dll, which the others do not have.
+LUA_FUNCTION(Native_ShaderApi) {
+	LUA->PushString(loadedShaderApi().c_str());
+	return 1;
+}
 
 LUA_FUNCTION(Native_Init) {
 	bool ok = initMaterials();
@@ -743,6 +786,8 @@ LUA_FUNCTION(Native_Stats) {
 	num("staticMeshes", s.staticMeshes);
 	num("tilesTotal", s.tilesTotal);
 	num("draws", info.draws);
+	num("buffers", info.buffers);
+	LUA->PushString(info.bufferError.c_str()); LUA->SetField(-2, "bufferError");
 	num("jobsQueued", g_jobsQueued);
 	num("jobsRun", g_jobsRun);
 	LUA->PushBool(g_jobThread != 0 && g_jobThread != g_luaThread); LUA->SetField(-2, "jobsOnRenderThread");
@@ -760,7 +805,7 @@ GMOD_MODULE_OPEN() {
 	LUA->PushSpecial(SPECIAL_GLOB);
 	LUA->CreateTable();
 	const std::pair<const char*, CFunc> functions[] = {
-		{ "Init", Native_Init }, { "SetSurface", Native_SetSurface }, { "SetShape", Native_SetShape },
+		{ "ShaderApi", Native_ShaderApi }, { "Init", Native_Init }, { "SetSurface", Native_SetSurface }, { "SetShape", Native_SetShape },
 		{ "Tiles", Native_Tiles }, { "SetDepth", Native_SetDepth }, { "ApplyDepth", Native_ApplyDepth },
 		{ "SetBodies", Native_SetBodies }, { "AddImpulse", Native_AddImpulse }, { "AddFoam", Native_AddFoam },
 		{ "SetWaves", Native_SetWaves }, { "Pushes", Native_Pushes },
@@ -775,7 +820,7 @@ GMOD_MODULE_OPEN() {
 		LUA->PushCFunction(f.second);
 		LUA->SetField(-2, f.first);
 	}
-	LUA->PushNumber(10);  // the addon checks it (cl_native.lua)
+	LUA->PushNumber(12);  // the addon checks it (cl_native.lua)
 	LUA->SetField(-2, "Version");
 	LUA->SetField(-2, "VWaterNative");
 	LUA->Pop();
