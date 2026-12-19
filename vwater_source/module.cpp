@@ -666,6 +666,21 @@ render::DrawParams drawParams(ILuaBase* LUA) {
 	p.useDepth = fieldBool(LUA, 1, "useDepth", true);
 	num("shoreFoam", p.shoreFoam, 0, 4);
 	num("shoreWidth", p.shoreWidth, 1, 60);
+	fieldVec(LUA, 1, "gerstner", p.gerstner, 24);
+	num("gerstnerFade", p.gerstnerFade, 1, 4096);
+	{
+		// (the water's box is judged with a margin of 64 units: the waves stay inside it)
+		float total = 0;
+		for (float& w : p.gerstner)
+			if (!std::isfinite(w)) w = 0;
+		for (int k = 0; k < 4; ++k) {
+			p.gerstner[16 + k] = std::clamp(p.gerstner[16 + k], 0.0f, 40.0f);
+			p.gerstner[20 + k] = std::clamp(p.gerstner[20 + k], 0.0f, 1.0f);
+			total += p.gerstner[16 + k];
+		}
+		if (total > 40.0f)
+			for (int k = 0; k < 4; ++k) p.gerstner[16 + k] *= 40.0f / total;
+	}
 	p.underwater = fieldBool(LUA, 1, "underwater", false);
 	p.useReflection = fieldBool(LUA, 1, "useReflection", true);
 	// (a whole number, kept exact: not through num, which makes floats)
@@ -820,7 +835,7 @@ GMOD_MODULE_OPEN() {
 		LUA->PushCFunction(f.second);
 		LUA->SetField(-2, f.first);
 	}
-	LUA->PushNumber(12);  // the addon checks it (cl_native.lua)
+	LUA->PushNumber(13);  // the addon checks it (cl_native.lua)
 	LUA->SetField(-2, "Version");
 	LUA->SetField(-2, "VWaterNative");
 	LUA->Pop();

@@ -21,7 +21,7 @@ function N.Load()
 		N.error = "the module did not load: " .. tostring(err)
 		return false
 	end
-	if (VWaterNative.Version or 0) < 12 then
+	if (VWaterNative.Version or 0) < 13 then
 		N.error = "garrysmod/lua/bin/gmcl_vwater_win64.dll is out of date: close the game and replace it"
 		N.outdated = true
 		return false

@@ -48,6 +48,24 @@ VWater_Data = {
 		calm = { label = "Calm (mirror flat)", detail = 0, repeatUnits = 256, motion = { { 0, 0 }, { 0, 0 } } },
 		ripple = { label = "Ripples", detail = 0.6, repeatUnits = 160, motion = { { 0.05, 0.035 }, { -0.03, -0.055 } } },
 		swell = { label = "Waves", detail = 0.9, repeatUnits = 480, motion = { { 0.018, 0.012 }, { -0.011, -0.02 } } },
+		-- ripples on top of Gerstner waves (see `gerstner` below): the water's surface itself moves
+		gerstner = { label = "Gerstner waves", detail = 0.6, repeatUnits = 160, motion = { { 0.05, 0.035 }, { -0.03, -0.055 } },
+			gerstner = true },
+	},
+	-- The Gerstner waves: four that cross each other, with their heading from the chosen wave
+	-- direction (turned by angle, degrees), their length in units (stretched by the wave size),
+	-- their height in units and where each starts in its cycle. The sum of the heights is kept
+	-- under 40: the water is culled with that much room.
+	gerstner = {
+		gravity = 386,       -- units/s^2: waves of this length travel at sqrt(gravity * length / 2pi)
+		minLength = 384,     -- the mesh has a vertex every 64 units
+		fade = 48,           -- water shallower than this calms towards the land, units
+		set = {
+			{ angle = 0, length = 1600, height = 11.5, phase = 0 },
+			{ angle = 17, length = 1000, height = 6.5, phase = 2.1 },
+			{ angle = -26, length = 640, height = 3.8, phase = 4.0 },
+			{ angle = 48, length = 520, height = 2.2, phase = 5.3 },
+		},
 	},
 	-- Quality presets: what each sets of the options that cost frame or processor time (the
 	-- water's look is left as it is). Medium is the defaults.
@@ -80,7 +98,7 @@ VWater_Data = {
 	},
 	order = {
 		types = { "pool", "clear", "lake", "ocean", "murky", "muddy" },
-		waves = { "calm", "ripple", "swell" },
+		waves = { "calm", "ripple", "swell", "gerstner" },
 		presets = { "minimal", "low", "medium", "high", "ultra" },
 	},
 }

@@ -18,6 +18,34 @@ namespace {
 
 const char* kShader = R"HLSL(
 row_major float4x4 gViewProj : register(c0);
+float4 gDirX  : register(c4);   // see DrawParams::gerstner: four waves in each
+float4 gDirY  : register(c5);
+float4 gK     : register(c6);
+float4 gPhase : register(c7);
+float4 gAmp   : register(c8);
+float4 gSteep : register(c9);
+float4 gGer   : register(c10);  // calm-down depth, grid size, 0, on
+
+// sin of angles in radians to within 0.1%, from a parabola made rounder (so that it needs no
+// instruction the oldest shader compilers lack)
+float4 wavesin(float4 x) {
+	float4 t = frac(x * 0.15915494 + 0.5) * 2 - 1;  // -1 to 1 for -pi to pi
+	float4 y = 4 * t - 4 * t * abs(t);
+	return 0.225 * (y * abs(y) - y) + y;
+}
+
+// The four waves' sum at a point: how far it moves (x, y, up) and the slope's parts (x, y,
+// and the divisor of both). The phase of each is worked out by the game, which keeps the
+// numbers small however long it has run.
+void gerstnerAt(float2 p, out float3 d, out float3 n) {
+	float4 phase = gK * (gDirX * p.x + gDirY * p.y) + gPhase;
+	float4 s = gAmp * wavesin(phase);
+	float4 c = gAmp * wavesin(phase + 1.5707963);
+	float4 qc = gSteep * c;
+	d = float3(dot(qc, gDirX), dot(qc, gDirY), dot(s, float4(1, 1, 1, 1)));
+	float4 kc = gK * c;
+	n = float3(-dot(kc, gDirX), -dot(kc, gDirY), 1 - dot(gSteep * gK * s, float4(1, 1, 1, 1)));
+}
 
 struct VSOut {
 	float4 pos : POSITION;
@@ -39,9 +67,30 @@ struct PSIn {
 
 VSOut vs_main(float3 pos : POSITION, float3 normal : NORMAL, float foam : TEXCOORD0, float2 water : TEXCOORD1) {
 	VSOut o;
-	o.pos = mul(float4(pos, 1), gViewProj);
+	// (worked out for every vertex, with all heights 0 when there are no waves: that adds
+	// nothing, and costs the card a few dozen operations a vertex)
+	// Worked out at the corners of the 64-unit grid and blended between them, so that
+	// every mesh, coarse or fine, lies on one surface and has no cracks between its parts.
+	float2 q = pos.xy / gGer.y;
+	float2 f = frac(q);
+	float2 o0 = (q - f) * gGer.y;
+	float3 d00, d10, d01, d11, n00, n10, n01, n11;
+	gerstnerAt(o0, d00, n00);
+	gerstnerAt(o0 + float2(gGer.y, 0), d10, n10);
+	gerstnerAt(o0 + float2(0, gGer.y), d01, n01);
+	gerstnerAt(o0 + gGer.yy, d11, n11);
+	float4 w = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y);
+	float3 d = d00 * w.x + d10 * w.y + d01 * w.z + d11 * w.w;
+	float3 n = n00 * w.x + n10 * w.y + n01 * w.z + n11 * w.w;
+	// calmer where the water is shallow, so that it meets the land
+	float calm = saturate(water.x / gGer.x);
+	calm = lerp(1, calm * calm * (3 - 2 * calm), saturate(water.x + 1));  // (-1: depth not known)
+	float3 at = pos + d * calm;
+	float2 slope = normal.xy / max(normal.z, 0.1) + calm * n.xy / max(n.z, 0.1);
+	float3 nrm = normalize(float3(slope, 1));
+	o.pos = mul(float4(at, 1), gViewProj);
 	o.world = pos;
-	o.normal = normal;
+	o.normal = nrm;
 	o.clip = o.pos;
 	o.foam = foam;
 	o.water = water;
@@ -897,6 +946,13 @@ void draw(IDirect3DDevice9* dev, const water::Frame& frame, const DrawParams& p)
 	float m[16];
 	viewProjection(p, m);
 	dev->SetVertexShaderConstantF(0, m, 4);
+	{
+		bool gerstner = false;
+		for (int k = 0; k < 4; ++k) gerstner = gerstner || p.gerstner[16 + k] > 0.0001f;
+		const float g[4] = { std::max(p.gerstnerFade, 1.0f), 64.0f, 0, gerstner ? 1.0f : 0.0f };
+		dev->SetVertexShaderConstantF(4, p.gerstner, 6);
+		dev->SetVertexShaderConstantF(10, g, 1);
+	}
 
 	float repeatInv = 1.0f / std::max(p.repeat, 1.0f);
 	const float c[13][4] = {

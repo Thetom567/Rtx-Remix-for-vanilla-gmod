@@ -6,6 +6,7 @@
 local W = VWater
 local R = W.Ripples
 local S = W.Surface
+local D = VWater_Data
 local F = W.Float or {}
 W.Float = F
 
@@ -14,6 +15,8 @@ local REACH = 4     -- units: a thing this close to the surface is in it
 local MOST = 32     -- things one report carries
 local QUIET = 1.5   -- pushes all weaker than this (units/s^2) are not worth sending
 local LIMIT = 511   -- the largest push a report can carry
+local GRAVITY = 600 -- units/s^2
+local DRAFT = { 8, 400 }  -- units: how deep a thing is taken to sit
 
 F.count = 0  -- things the last report pushed
 
@@ -36,6 +39,7 @@ local function afloat()
 			if plane then
 				list[#list + 1] = { index = ent:EntIndex(), plane = plane.index, x = x, y = y,
 					rx = (maxs.x - mins.x) * 0.5, ry = (maxs.y - mins.y) * 0.5,
+					draft = math.Clamp(plane.z - mins.z, DRAFT[1], DRAFT[2]),
 					far = eye:DistToSqr(Vector(x, y, plane.z)) }
 			end
 		end
@@ -67,11 +71,29 @@ function F.Send()
 	if not got then return end  -- the waves are being updated: ask again next frame
 	F.next = now + EVERY
 
+	-- the Gerstner waves, if there are any: the water under a thing rises and falls, and the
+	-- game's own buoyancy (which knows only the flat water) is helped to follow it. The
+	-- buoyancy of a thing sitting `draft` deep rises by gravity / draft for each unit the
+	-- water does, which is what is added; each side gets the water's height there.
+	local V = W.Render  -- (loaded after this file)
+	local g = s.gerstnerFloat > 0 and V.GerstnerSet(s, D.waves[s.waves], F.gerstner) or nil
+	F.gerstner = g or F.gerstner
+
 	local out = {}
 	for i, f in ipairs(list) do
 		local push, strongest = { f.index }, 0
+		local extra = { 0, 0, 0, 0, 0, 0 }
+		if g then
+			local _, ax, ay, az = V.GerstnerAt(g, f.x, f.y)
+			local stiff = GRAVITY / f.draft
+			extra[1], extra[2] = ax * s.gerstnerFloat, ay * s.gerstnerFloat
+			for k, side in ipairs({ { f.rx, 0 }, { -f.rx, 0 }, { 0, f.ry }, { 0, -f.ry } }) do
+				local h = V.GerstnerAt(g, f.x + side[1], f.y + side[2])
+				extra[k + 2] = (stiff * h + az) * s.gerstnerFloat
+			end
+		end
 		for k = 1, 6 do
-			local v = math.Clamp(math.Round((got[(i - 1) * 6 + k] or 0) * s.wavePush), -LIMIT, LIMIT)
+			local v = math.Clamp(math.Round((got[(i - 1) * 6 + k] or 0) * s.wavePush + extra[k]), -LIMIT, LIMIT)
 			push[k + 1] = v
 			strongest = math.max(strongest, math.abs(v))
 		end

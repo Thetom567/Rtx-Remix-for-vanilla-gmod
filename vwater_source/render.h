@@ -31,6 +31,11 @@ struct DrawParams {
 	bool useDepth = true;    // false: assume it everywhere
 	float shoreFoam = 1;     // thickness of the foam along land (0: none)
 	float shoreWidth = 24;   // how far from land it reaches, units
+	// Gerstner waves, moved in the vertex shader: six groups of one number for each of four
+	// waves: direction x, direction y, wave number, phase now, height, steepness (0 to 1).
+	// All heights 0: none.
+	float gerstner[24] = {};
+	float gerstnerFade = 48;  // water shallower than this is calmed towards the land, units
 	bool underwater = false;
 	bool useReflection = true;  // false (another view): the reflection capture is kept for later
 	// a number one higher each frame has the pixels this draw shows counted (0: not counted)

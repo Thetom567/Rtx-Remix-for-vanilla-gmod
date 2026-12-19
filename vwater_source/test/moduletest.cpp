@@ -263,7 +263,7 @@ int otherShaderApi(const std::string& api) {
 	const int before = threadCount();
 	open(&g_state);
 	Value lib = (*g_lua.globals.t)[keyOf(str("VWaterNative"))];
-	check(lib.type == Type::Table && (*lib.t)[keyOf(str("Version"))].n == 12, "the module is version 12");
+	check(lib.type == Type::Table && (*lib.t)[keyOf(str("Version"))].n == 13, "the module is version 13");
 	check(call("ShaderApi")[0].s == api, ("ShaderApi says " + api).c_str());
 	auto init = call("Init");
 	check(init[0].n == 0 && !init[1].s.empty(), ("Init refuses: " + init[1].s).c_str());
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
 	g_state.luabase = &g_lua;
 	open(&g_state);
 	check(g_lua.stack.empty(), "opening leaves the stack empty");
-	check((*(*g_lua.globals.t)[keyOf(str("VWaterNative"))].t)[keyOf(str("Version"))].n == 12, "the module is version 12");
+	check((*(*g_lua.globals.t)[keyOf(str("VWaterNative"))].t)[keyOf(str("Version"))].n == 13, "the module is version 13");
 	check(call("ShaderApi")[0].s == "shaderapidx9", "ShaderApi says shaderapidx9");
 	auto init = call("Init");
 	check(init[0].n == 1, ("Init " + init[1].s).c_str());
@@ -412,6 +412,25 @@ int main(int argc, char** argv) {
 	check(stat(s, "draws") > 0 && stat(s, "refraction") == 1 && statStr(s, "renderError").empty(),
 	      ("direct mode draws " + statStr(s, "renderError")).c_str());
 	save(d, out + "/module_direct.bmp");
+
+	// Gerstner waves are moved by the vertex shader: the picture changes with them, and is
+	// as it was when they have no height
+	{
+		auto picture = [&](const char* name) {
+			frameOf(false);
+			save(d, out + "/" + name);
+			return readFile(out + "/" + name);
+		};
+		const double k = 6.2831853 / 1000;
+		(*params.t)[keyOf(str("gerstner"))] = nums({ 1, 0, 0, 0,  0, 1, 1, 1,  k, k, k, k,  0.3, 0, 0, 0,  40, 0, 0, 0,  0.5, 0, 0, 0 });
+		auto g1 = picture("module_gerstner.bmp");
+		check(statStr(stats(), "renderError").empty() && stat(stats(), "draws") > 0, "water draws with Gerstner waves");
+		check(!g1.empty() && g1 != readFile(out + "/module_direct.bmp"), "...and they change how the water looks");
+		(*params.t)[keyOf(str("gerstner"))] = nums(std::vector<double>(24, 0.0));
+		auto g0 = picture("module_gerstner_off.bmp");
+		check(!g0.empty() && g0 == readFile(out + "/module_direct.bmp"), "...and with no height the water looks as it did");
+		(*params.t).erase(keyOf(str("gerstner")));
+	}
 
 	d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
 	setQueued(true);

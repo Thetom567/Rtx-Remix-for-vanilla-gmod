@@ -86,6 +86,62 @@ local function customColor()
 	return { math.Clamp(r, 0.001, 1), math.Clamp(g, 0.001, 1), math.Clamp(b, 0.001, 1) }
 end
 
+-- The Gerstner waves' numbers for the shader (see DrawParams::gerstner): for the four waves
+-- their heading, wave number, where each is in its cycle now, height and steepness. `.omega`
+-- (the angular speeds) is kept beside them for the floating things. Nil when the pattern
+-- has none.
+local TAU = math.pi * 2
+function V.GerstnerSet(s, wave, into)
+	local G = D.gerstner
+	if not (wave and wave.gerstner) or s.gerstnerHeight <= 0 then return nil end
+	local out, now = into or {}, CurTime()
+	out.omega = out.omega or {}
+	local base = math.rad(s.direction)
+	for i, w in ipairs(G.set) do
+		local a = base + math.rad(w.angle)
+		local k = TAU / math.max(w.length * s.scale, G.minLength)
+		local speed = math.sqrt(G.gravity * k) * s.speed
+		out[i], out[4 + i], out[8 + i] = math.cos(a), math.sin(a), k
+		out[12 + i] = (w.phase - speed * now) % TAU
+		out[16 + i], out[20 + i] = w.height * s.gerstnerHeight, s.gerstnerSharp
+		out.omega[i] = speed
+	end
+	return out
+end
+
+-- What the waves of V.GerstnerSet do at a place: the height of the surface there (as the
+-- shader has it: worked out on a 64-unit grid and blended between), and how fast the water
+-- there is being accelerated: across (x, y) and up (z), units/s^2.
+local GRID = 64
+local function heightAt(g, x, y)
+	local h = 0
+	for i = 1, 4 do
+		h = h + g[16 + i] * math.sin(g[8 + i] * (g[i] * x + g[4 + i] * y) + g[12 + i])
+	end
+	return h
+end
+function V.GerstnerAt(g, x, y)
+	local gx, gy = math.floor(x / GRID), math.floor(y / GRID)
+	local fx, fy = x / GRID - gx, y / GRID - gy
+	gx, gy = gx * GRID, gy * GRID
+	local h = heightAt(g, gx, gy) * (1 - fx) * (1 - fy) + heightAt(g, gx + GRID, gy) * fx * (1 - fy)
+		+ heightAt(g, gx, gy + GRID) * (1 - fx) * fy + heightAt(g, gx + GRID, gy + GRID) * fx * fy
+	local ax, ay, az = 0, 0, 0
+	for i = 1, 4 do
+		local th = g[8 + i] * (g[i] * x + g[4 + i] * y) + g[12 + i]
+		local w2 = g.omega[i] * g.omega[i]
+		local across = -w2 * g[20 + i] * g[16 + i] * math.cos(th)
+		ax, ay = ax + across * g[i], ay + across * g[4 + i]
+		az = az - w2 * g[16 + i] * math.sin(th)
+	end
+	return h, ax, ay, az
+end
+
+local function gerstner(s, wave)
+	P.gerstner = V.GerstnerSet(s, wave, P.gerstner)
+	P.gerstnerFade = P.gerstner and D.gerstner.fade or nil
+end
+
 local function water(s)
 	local t, wave = D.types[s.type], D.waves[s.waves]
 	local color, clarity, ior = t.color, t.clarity, t.ior
@@ -95,6 +151,7 @@ local function water(s)
 		ior = math.Clamp(W.cv.ior:GetFloat(), 1, 2)
 	end
 	P.tint, P.clarity, P.ior, P.deep, P.depth = color, clarity, ior, t.deep, t.depth
+	gerstner(s, wave)
 	P.strength = wave.detail * s.strength
 	P.repeatUnits = wave.repeatUnits * s.scale
 	P.refraction = W.cv.refraction:GetFloat()

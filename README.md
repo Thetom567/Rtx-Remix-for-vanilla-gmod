@@ -24,6 +24,7 @@ It contains `gmcl_vwater_win64.dll`. See [Installation](#installation).
 - Shoreline foam, depth-based colour (clear shallows, dark deep water) and refraction
 - Optional world reflections, with a cheap map-and-sky mode
 - Under-water view effects: sky, wavering view and sun shafts
+- Gerstner waves: a wave style where the water surface itself rises and falls, with floating objects riding it
 - Floating objects pushed by the waves (host only)
 - Quality presets from Minimal to Ultra
 
